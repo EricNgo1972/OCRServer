@@ -34,7 +34,8 @@ Production-grade OCR microservice for ERP systems. Built with .NET 10 and Tesser
 ## API Endpoint
 
 Public utility routes:
-- `GET /` redirects to `/dashboard`
+- `GET /` test page: describes the API and lets you upload a file to try it (enter your API key)
+- `GET /health` returns `{"status":"ok"}` (provisioner health probe)
 - `GET /dashboard` shows request counters
 - `GET /dashboard/stats` returns the dashboard totals as JSON
 - `GET /swagger` opens the Swagger UI
@@ -112,8 +113,8 @@ Configure in `appsettings.json` (loaded once at startup):
     "MaxPdfPages": 30
   },
   "ApiKeys": {
-    "warehouse-app": {
-      "Key": "abc123",
+    "warehouse": {
+      "Key": "a-long-random-key-for-warehouse",
       "RequestsPerMinute": 30,
       "MaxConcurrent": 2
     }
@@ -121,7 +122,14 @@ Configure in `appsettings.json` (loaded once at startup):
 }
 ```
 
-Every OCR request is logged: `OCR | client=warehouse-app | pages=4 | size=2.3MB | ms=1820 | status=200 | ok`
+**API keys.** No key ships with the app, and **the server refuses to start without one** (exit code 64).
+- `OCR_API_KEY` environment variable: the main key (client `default`). This is what mk-provisioning sets per
+  tenant. Optional limits: `OCR_API_KEY_RPM` (default 30) and `OCR_API_KEY_CONCURRENCY` (default 2).
+- `ApiKeys` section: extra clients with their own limits, as above. As environment variables:
+  `ApiKeys__warehouse__Key=...` (client names: letters, digits and `_` only).
+- Outside Development, keys shorter than 16 characters are ignored.
+
+Every OCR request is logged: `OCR | client=warehouse | pages=4 | size=2.3MB | ms=1820 | status=200 | ok`
 
 ## Deployment
 
@@ -240,11 +248,11 @@ Invoke-WebRequest -Uri $uri -Method Post -Form $form -Headers $headers -OutFile 
 
 ## Docker
 
-See `Dockerfile` (ASP.NET Core 10 runtime image, runs as the non-root `app` user, listens on port 5100).
+See `Dockerfile` (ASP.NET Core 10 runtime image, runs as the non-root `app` user, listens on port 8080).
 
 ```bash
 docker build -t ocr-server .
-docker run -p 5100:5100 -e ApiKeys__dev__Key=dev-key ocr-server
+docker run -p 8080:8080 -e OCR_API_KEY=$(openssl rand -hex 24) ocr-server
 ```
 
 ## Systemd Service

@@ -90,6 +90,15 @@ builder.Logging.AddDebug();
 
 var app = builder.Build();
 
+// No API key, no server: refuse to start rather than serve OCR to anyone (exit 64 = configuration error).
+if (app.Services.GetRequiredService<ApiKeyStore>().Count == 0)
+{
+    app.Logger.LogCritical("No usable API key: refusing to start. Set {Variable} ({Min}+ characters) or an ApiKeys entry.",
+        ApiKeyStore.EnvironmentVariable, ApiKeyStore.MinKeyLength);
+    Environment.ExitCode = 64;
+    return;
+}
+
 app.UseSwagger();
 app.UseSwaggerUI(options =>
 {
@@ -98,6 +107,11 @@ app.UseSwaggerUI(options =>
 });
 
 app.UseHttpsRedirection();
+
+// "/" serves wwwroot/index.html: API description and an upload form for testing.
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
 app.UseRouting();
 app.UseMiddleware<GlobalExceptionHandler>();
 app.UseMiddleware<OcrRequestAuditMiddleware>();
@@ -108,7 +122,8 @@ app.UseMiddleware<OcrRequestValidationMiddleware>();
 app.UseAuthorization();
 app.MapControllers();
 
-app.MapGet("/", () => Results.Redirect("/dashboard"));
+// Liveness probe for the provisioner (catalog HealthPath).
+app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 app.MapGet("/dashboard/stats", (OcrDashboardMetrics metrics) => Results.Ok(metrics.GetSnapshot()));
 

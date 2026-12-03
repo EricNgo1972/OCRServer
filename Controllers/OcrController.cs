@@ -96,8 +96,8 @@ public class OcrController : ControllerBase
     /// </summary>
     [HttpPost("pdf")]
     [EnableRateLimiting("ocr")]
-    [Produces("application/pdf")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    // No [Produces("application/pdf")]: it would turn every JSON error below into an empty 406.
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "application/pdf")]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     public async Task<IActionResult> CreateSearchablePdf([FromForm] OcrRequest request)

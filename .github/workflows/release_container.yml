@@ -1,0 +1,108 @@
+name: Release Container
+
+# Manual only, like the other Maple release workflows. Build-and-push only: deployment is done by
+# mk-provisioning from the catalog row this workflow prints in its summary.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Image tag (e.g. 1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write        # push to GitHub Container Registry
+
+env:
+  IMAGE: ghcr.io/ericngo1972/mk-ocr   # GHCR image names must be lowercase
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f Dockerfile -t mk-ocr:ci .
+
+      # Prove the image honours the provisioner's contract before it is published.
+      - name: Verify the image serves
+        run: |
+          key=ci-only-api-key-0123456789
+          base=http://localhost:18080
+
+          fail() {
+            echo "::error ::$1"
+            docker logs verify || true
+            docker rm -f verify > /dev/null || true
+            exit 1
+          }
+          wait_for() {   # wait_for PATH SECONDS: until PATH answers 2xx
+            for _ in $(seq 1 "$2"); do
+              curl -fsS -o /dev/null "$base$1" 2>/dev/null && return 0
+              sleep 1
+            done
+            return 1
+          }
+          status() { curl -s -o /tmp/body -w '%{http_code}' "$@"; }
+
+          # No key: the container must refuse to run, not serve the internet anonymously.
+          docker run -d --name verify mk-ocr:ci > /dev/null
+          code=$(docker wait verify)
+          [ "$code" = "64" ] || fail "a container with no OCR_API_KEY did not refuse to start (exit $code)"
+          docker logs verify 2>&1 | grep -q 'refusing to start' || fail "the refusal does not say why"
+          docker rm verify > /dev/null
+          echo "  ok: no API key, no server"
+
+          # Exactly what the provisioner runs: loopback port, memory cap, TENANT_ID/TENANT_LOCALE, .NET env, the secret.
+          docker run -d --name verify -p 127.0.0.1:18080:8080 --memory=2g --memory-swap=2g \
+            -e TENANT_ID=ci -e TENANT_LOCALE=en-CA -e ASPNETCORE_ENVIRONMENT=Production -e DOTNET_gcServer=0 \
+            -e OCR_API_KEY=$key mk-ocr:ci > /dev/null
+
+          wait_for /health 60 || fail "/health did not answer within the provisioner's 60s"
+          echo "  ok: /health answers (the catalog HealthPath)"
+
+          [ "$(status $base/)" = "200" ] && grep -q 'OCR' /tmp/body || fail "the test page at / is not served"
+          echo "  ok: test page at /"
+
+          [ "$(status -X POST -F file=@tests/samples/invoice.jpg $base/api/ocr)" = "401" ] || fail "OCR without a key was not refused"
+          [ "$(status -X POST -H 'X-API-Key: change-me' -F file=@tests/samples/invoice.jpg $base/api/ocr)" = "403" ] || fail "a wrong key was not refused"
+          echo "  ok: missing and wrong keys refused"
+
+          code=$(status -X POST -H "X-API-Key: $key" -F file=@tests/samples/invoice.jpg -F language=eng $base/api/ocr)
+          [ "$code" = "200" ] || fail "OCR of the sample invoice returned $code: $(cat /tmp/body)"
+          grep -q 'INVOICE' /tmp/body || fail "OCR of the sample invoice did not read 'INVOICE'"
+          grep -q 'MAPLE' /tmp/body || fail "OCR of the sample invoice did not read 'MAPLE'"
+          echo "  ok: sample invoice read"
+
+          docker stop verify > /dev/null
+          docker rm verify > /dev/null
+          echo "  ok: stopped"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: |
+          docker tag mk-ocr:ci "$IMAGE:${{ inputs.version }}"
+          docker tag mk-ocr:ci "$IMAGE:latest"
+          docker push "$IMAGE:${{ inputs.version }}"
+          docker push "$IMAGE:latest"
+
+      # This summary is the deploy handoff: what the provisioner's catalog row must say.
+      - name: Summary
+        run: |
+          {
+            echo "Pushed \`$IMAGE:${{ inputs.version }}\` and \`$IMAGE:latest\`"
+            echo ""
+            echo "Catalog row -> ImageRepository=$IMAGE, ImageTag=latest (or ${{ inputs.version }}), InternalPort=8080, HealthPath=/health, DataMountPath=(blank), InjectDotNetDefaults=true, Memory=2g, Args=(blank), IssuesActivation=false, ClientPath=(blank), BackupByDump=false, HostNetwork=false"
+            echo ""
+            echo "Product env -> \`OCR_API_KEY\` (secret, **required**, 16+ characters): a tenant without it refuses to start. Callers send it as \`X-API-Key\`; the test page at / asks for it."
+          } >> "$GITHUB_STEP_SUMMARY"
