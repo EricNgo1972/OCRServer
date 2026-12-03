@@ -1,6 +1,6 @@
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
 WORKDIR /app
-EXPOSE 5100
+EXPOSE 8080
 
 # Tesseract CLI, Poppler (pdftoppm, pdftotext, pdfinfo, pdfunite), libatomic for OpenCV's native runtime.
 # Language data (eng, fra, vie) is bundled with the app in ./tessdata.
