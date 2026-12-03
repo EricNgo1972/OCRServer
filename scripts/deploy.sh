@@ -2,17 +2,17 @@
 # Deploy OCR Server to a Linux host via rsync and restart the service.
 #
 # Target server must have installed:
-#   poppler-utils (pdftoppm, pdftotext)
+#   .NET 10 ASP.NET Core runtime
+#   poppler-utils (pdftoppm, pdftotext, pdfinfo, pdfunite)
 #   tesseract-ocr
-#   libtesseract-dev
-#   libleptonica-dev
+#   libatomic1 (needed by the bundled OpenCV native library)
 #
 # Example (Debian/Ubuntu):
-#   sudo apt-get install -y poppler-utils tesseract-ocr libtesseract-dev libleptonica-dev
+#   sudo apt-get install -y poppler-utils tesseract-ocr libatomic1
 
 set -euo pipefail
 
-SOURCE="/mnt/c/Business Solutions/OCR Server/bin/Release/net8.0/linux/publish/"
+SOURCE="/mnt/c/Business Solutions/OCR Server/bin/Release/net10.0/linux/publish/"
 TARGET_USER="eric"
 TARGET_HOST="192.168.2.4"
 TARGET_PATH="/var/www/ocr/app"

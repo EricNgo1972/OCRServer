@@ -72,23 +72,16 @@ builder.Services.AddRateLimiter(options =>
     });
 });
 
-if (OperatingSystem.IsLinux())
-{
-    builder.Services.AddSingleton<PdfTextExtractor>();
-    builder.Services.AddSingleton<IOcrService, LinuxOcrService>();
-    builder.Services.AddSingleton<ISearchablePdfService, LinuxSearchablePdfService>();
-    builder.Services.AddSingleton<PdftoppmPdfRenderer>();
-}
-else
-{
-    builder.Services.AddSingleton<IOcrService, WindowsOcrService>();
-    builder.Services.AddSingleton<ISearchablePdfService, WindowsSearchablePdfService>();
-    builder.Services.AddSingleton<IPdfRenderer, PdfiumPdfRenderer>();
-    builder.Services.AddSingleton<WindowsPdfPageImageRenderer>();
-    builder.Services.AddSingleton<ImagePreprocessor>();
-    builder.Services.AddSingleton<DeskewHelper>();
-}
+if (!OperatingSystem.IsLinux())
+    throw new PlatformNotSupportedException("OCR Server runs on Linux only (Poppler + Tesseract CLI).");
 
+builder.Services.AddSingleton<PdfTextExtractor>();
+builder.Services.AddSingleton<PdftoppmPdfRenderer>();
+builder.Services.AddSingleton<DeskewHelper>();
+builder.Services.AddSingleton<PageCropper>();
+builder.Services.AddSingleton<ImagePreprocessor>();
+builder.Services.AddSingleton<IOcrService, OcrService>();
+builder.Services.AddSingleton<ISearchablePdfService, LinuxSearchablePdfService>();
 builder.Services.AddSingleton<TesseractRunner>();
 
 builder.Logging.ClearProviders();

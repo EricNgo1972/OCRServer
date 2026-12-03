@@ -7,13 +7,6 @@ on:
         description: Version ID for the release package
         required: true
         type: string
-      target_os:
-        description: Release target
-        required: true
-        type: choice
-        options:
-          - windows
-          - linux
 
 permissions:
   contents: write
@@ -33,10 +26,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
 
       - name: Resolve package settings
         id: vars
@@ -45,29 +38,15 @@ jobs:
           set -euo pipefail
 
           VERSION="${{ inputs.version }}"
-          TARGET_OS="${{ inputs.target_os }}"
 
           if [[ -z "$VERSION" ]]; then
             echo "Version input is required." >&2
             exit 1
           fi
 
-          case "$TARGET_OS" in
-            windows)
-              echo "runtime=win-x64" >> "$GITHUB_OUTPUT"
-              echo "archive_name=OCRServer-${VERSION}-windows.zip" >> "$GITHUB_OUTPUT"
-              echo "package_dir=release/OCRServer-${VERSION}-windows" >> "$GITHUB_OUTPUT"
-              ;;
-            linux)
-              echo "runtime=linux-x64" >> "$GITHUB_OUTPUT"
-              echo "archive_name=OCRServer-${VERSION}-linux.tar.gz" >> "$GITHUB_OUTPUT"
-              echo "package_dir=release/OCRServer-${VERSION}-linux" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "Unsupported target_os: $TARGET_OS" >&2
-              exit 1
-              ;;
-          esac
+          echo "runtime=linux-x64" >> "$GITHUB_OUTPUT"
+          echo "archive_name=OCRServer-${VERSION}-linux.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "package_dir=release/OCRServer-${VERSION}-linux" >> "$GITHUB_OUTPUT"
 
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_name=OCRServer v${VERSION}" >> "$GITHUB_OUTPUT"
@@ -114,17 +93,7 @@ jobs:
           test -d "${{ steps.vars.outputs.package_dir }}"
           find "${{ steps.vars.outputs.package_dir }}" -maxdepth 2 -type f | sort | sed -n '1,200p'
 
-      - name: Package Windows release
-        if: ${{ inputs.target_os == 'windows' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release
-          zip -r "${{ steps.vars.outputs.archive_name }}" "$(basename "${{ steps.vars.outputs.package_dir }}")"
-          test -f "${{ steps.vars.outputs.archive_name }}"
-
       - name: Package Linux release
-        if: ${{ inputs.target_os == 'linux' }}
         shell: bash
         run: |
           set -euo pipefail

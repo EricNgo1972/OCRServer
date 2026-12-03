@@ -1,33 +1,25 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <DockerDefaultTargetOS>Linux</DockerDefaultTargetOS>
     <UserSecretsId>0d8acca9-e545-4431-9f93-2d5146c2e5c7</UserSecretsId>
-    <NoWarn>$(NoWarn);CA1416</NoWarn>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <!-- Use platform-specific RID so native runtimes (OpenCvSharp, PDFium) are copied. -->
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' == 'Windows_NT'">win-x64</RuntimeIdentifier>
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' != 'Windows_NT'">linux-x64</RuntimeIdentifier>
+    <!-- Linux-only service: always build for linux-x64 so the OpenCV native runtime is copied. -->
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">linux-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Bundle Tesseract language data: copy tessdata folder to output so the app works without system install -->
+    <!-- Bundle Tesseract language data: copy tessdata folder to output so the app works without system language packs -->
     <Content Include="tessdata\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="tessdata" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="OpenCvSharp4" Version="4.9.0.20240103" />
-    <PackageReference Include="PDFiumCore" Version="146.0.7678.1" />
-    <PackageReference Include="PdfSharpCore" Version="1.3.67" />
-    <PackageReference Include="Tesseract" Version="5.2.0" />
-    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <PackageReference Include="OpenCvSharp4" Version="4.14.0.20261127" />
+    <PackageReference Include="OpenCvSharp4.official.runtime.linux-x64.slim" Version="4.14.0.20261127" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.5.0" />
     <PackageReference Include="UglyToad.PdfPig" Version="1.7.0-custom-5" />
-  </ItemGroup>
-  <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))">
-    <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.9.0.20240103" />
   </ItemGroup>
 
 </Project>

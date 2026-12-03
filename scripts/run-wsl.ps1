@@ -1,8 +1,8 @@
 # Build for Linux (linux-x64) then run the app inside WSL.
 # Use this when you want to run/debug in WSL from a Windows project folder.
-# Linux pipeline: pdftotext / pdftoppm + Tesseract (no OpenCV, no PDFium).
+# Pipeline: pdftotext / pdftoppm -> OpenCV preprocessing -> Tesseract CLI.
 #
-# If you see "pdftoppm" or "tesseract" or "libtesseract.so.4" not found, install WSL deps once:
+# If you see "pdftoppm", "tesseract" or "libatomic.so.1" not found, install WSL deps once:
 #   wsl -e bash -c "cd '/mnt/c/Business Solutions/OCR Server' && bash scripts/setup-wsl-deps.sh"
 
 $ErrorActionPreference = "Stop"
@@ -19,7 +19,7 @@ try {
     $drive = $winPath.Substring(0, 1).ToLower()
     $rest = $winPath.Substring(2).Replace("\", "/")
     $wslPath = "/mnt/$drive$rest"
-    $dllPath = "$wslPath/bin/Debug/net8.0/linux-x64/OCRServer.dll"
+    $dllPath = "$wslPath/bin/Debug/net10.0/linux-x64/OCRServer.dll"
 
     Write-Host "Starting app in WSL: $dllPath" -ForegroundColor Cyan
     wsl -e bash -c "export ASPNETCORE_URLS='https://localhost:5001;http://localhost:5000' && export ASPNETCORE_ENVIRONMENT=Development && dotnet '$dllPath'"

@@ -85,7 +85,8 @@ public sealed class OcrRequestValidationMiddleware
 
         var fileName = file.FileName?.ToLowerInvariant() ?? "";
         var contentType = file.ContentType?.ToLowerInvariant() ?? "";
-        var isPdf = contentType.Contains("pdf") || fileName.EndsWith(".pdf");
+        var isPdf = contentType.Contains("pdf") || fileName.EndsWith(".pdf") ||
+                    await FileTypeSniffer.IsPdfAsync(file, context.RequestAborted);
 
         if (OcrEndpointMatcher.IsSearchablePdfRequest(context) && !isPdf)
         {

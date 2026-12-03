@@ -3,114 +3,132 @@ using OpenCvSharp;
 namespace OCRServer.Processing;
 
 /// <summary>
-/// Helper class for detecting and correcting image skew
-/// Uses projection profile method for deskewing
+/// Detects and corrects page skew with the projection-profile method: when text rows are
+/// horizontal, the row-by-row ink totals alternate sharply between text and gaps. The angle
+/// that maximises that sharpness is the skew. Unlike line-fitting methods, it works for
+/// layouts made of short pieces (invoice columns, labels, numbers).
 /// </summary>
 public class DeskewHelper
 {
+    /// <summary>Corrections smaller than this are skipped (not worth the resampling blur).</summary>
+    public const double MinAngle = 0.3;
+
+    /// <summary>Search range in degrees, either way. Larger tilts are treated as page rotation, not skew.</summary>
+    public const double MaxAngle = 15.0;
+
+    /// <summary>Width of the working copy. Smaller is faster; angles don't depend on scale.</summary>
+    private const int WorkingWidth = 1000;
+
     /// <summary>
-    /// Detects and corrects skew angle in degrees
-    /// Returns the angle in degrees (positive = counterclockwise)
+    /// Best score must beat the average over all candidate angles by this factor, otherwise
+    /// there is no clear row structure (blank page, picture, heavy noise) and nothing is corrected.
     /// </summary>
-    public double DetectSkewAngle(Mat image)
+    private const double MinContrast = 1.15;
+
+    /// <summary>
+    /// Returns the skew angle in degrees to pass to <see cref="Deskew"/>, or 0 if none/unreliable.
+    /// </summary>
+    public double DetectSkewAngle(Mat gray)
     {
-        if (image.Empty())
+        if (gray.Empty())
             return 0.0;
 
-        // Convert to grayscale if needed
-        Mat gray = image.Channels() == 1 ? image.Clone() : new Mat();
-        if (image.Channels() != 1)
-        {
-            Cv2.CvtColor(image, gray, ColorConversionCodes.BGR2GRAY);
-        }
+        double scale = Math.Min(1.0, (double)WorkingWidth / gray.Width);
+        using var small = new Mat();
+        Cv2.Resize(gray, small, new Size(), scale, scale, InterpolationFlags.Area);
+        Cv2.MedianBlur(small, small, 3);
 
-        // Apply binary threshold for better edge detection
-        Mat binary = new Mat();
-        Cv2.Threshold(gray, binary, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+        // Ink -> white, specks removed so noise doesn't add to the row totals. A local threshold,
+        // because one global level turns the dark side of an unevenly lit photo into solid "ink".
+        using var binary = new Mat();
+        Cv2.AdaptiveThreshold(small, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.BinaryInv, 25, 15);
+        using var speck = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(2, 2));
+        Cv2.MorphologyEx(binary, binary, MorphTypes.Open, speck);
 
-        // Use morphological operations to connect text lines
-        Mat kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
-        Mat morphed = new Mat();
-        Cv2.MorphologyEx(binary, morphed, MorphTypes.Close, kernel);
-
-        // Detect edges
-        Mat edges = new Mat();
-        Cv2.Canny(morphed, edges, 50, 150, 3);
-
-        // Use HoughLinesP to detect lines
-        LineSegmentPoint[] lines = Cv2.HoughLinesP(edges, 1, Math.PI / 180, 100, 100, 10);
-
-        if (lines.Length == 0)
-        {
-            gray.Dispose();
-            binary.Dispose();
-            kernel.Dispose();
-            morphed.Dispose();
-            edges.Dispose();
+        if (Cv2.CountNonZero(binary) == 0)
             return 0.0;
-        }
 
-        // Calculate angles from detected lines
-        List<double> angles = new List<double>();
-        foreach (var line in lines)
+        // Coarse search in 1° steps, then refine to 0.1° around the best.
+        var scores = new List<double>();
+        double best = 0, bestScore = double.MinValue;
+        for (double a = -MaxAngle; a <= MaxAngle + 1e-9; a += 1.0)
         {
-            double angle = Math.Atan2(line.P2.Y - line.P1.Y, line.P2.X - line.P1.X) * 180.0 / Math.PI;
-            // Normalize to -45 to 45 degrees range
-            if (angle > 45)
-                angle -= 90;
-            if (angle < -45)
-                angle += 90;
-            angles.Add(angle);
+            double score = ProfileScore(binary, a);
+            scores.Add(score);
+            if (score > bestScore) { bestScore = score; best = a; }
         }
 
-        // Use median angle for robustness
-        angles.Sort();
-        double medianAngle = angles.Count % 2 == 0
-            ? (angles[angles.Count / 2 - 1] + angles[angles.Count / 2]) / 2.0
-            : angles[angles.Count / 2];
+        double coarse = best;
+        for (double a = coarse - 1.0; a <= coarse + 1.0 + 1e-9; a += 0.1)
+        {
+            double score = ProfileScore(binary, a);
+            if (score > bestScore) { bestScore = score; best = a; }
+        }
 
-        // Cleanup
-        gray.Dispose();
-        binary.Dispose();
-        kernel.Dispose();
-        morphed.Dispose();
-        edges.Dispose();
+        double mean = scores.Average();
+        if (mean <= 0 || bestScore / mean < MinContrast)
+            return 0.0;
 
-        // Only correct if angle is significant (> 0.5 degrees)
-        return Math.Abs(medianAngle) > 0.5 ? medianAngle : 0.0;
+        best = Math.Round(best, 1);
+        return Math.Abs(best) < MinAngle ? 0.0 : best;
     }
 
     /// <summary>
-    /// Rotates image to correct skew
+    /// Rotates the binary image and returns the sum of squared differences between adjacent
+    /// row totals: high when rows of text and gaps are crisply separated.
+    /// </summary>
+    private static double ProfileScore(Mat binary, double angle)
+    {
+        using var rotated = new Mat();
+        if (Math.Abs(angle) < 1e-9)
+        {
+            binary.CopyTo(rotated);
+        }
+        else
+        {
+            var center = new Point2f(binary.Width / 2f, binary.Height / 2f);
+            using var m = Cv2.GetRotationMatrix2D(center, angle, 1.0);
+            Cv2.WarpAffine(binary, rotated, m, binary.Size(), InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
+        }
+
+        using var rows = new Mat();
+        Cv2.Reduce(rotated, rows, ReduceDimension.Column, ReduceTypes.Sum, MatType.CV_64F);
+
+        int rowCount = rows.Rows;
+        double score = 0, previous = rows.At<double>(0, 0);
+        for (int y = 1; y < rowCount; y++)
+        {
+            double current = rows.At<double>(y, 0);
+            double d = current - previous;
+            score += d * d;
+            previous = current;
+        }
+        return score;
+    }
+
+    /// <summary>
+    /// Rotates by <paramref name="angle"/> degrees (OpenCV convention), enlarging the canvas
+    /// so nothing is cropped and filling the new border with white.
     /// </summary>
     public Mat Deskew(Mat image, double angle)
     {
-        if (Math.Abs(angle) < 0.5 || image.Empty())
+        if (Math.Abs(angle) < MinAngle || image.Empty())
             return image.Clone();
 
-        // Get image center
-        Point2f center = new Point2f(image.Width / 2.0f, image.Height / 2.0f);
+        var center = new Point2f(image.Width / 2f, image.Height / 2f);
+        using var m = Cv2.GetRotationMatrix2D(center, angle, 1.0);
 
-        // Create rotation matrix
-        Mat rotationMatrix = Cv2.GetRotationMatrix2D(center, angle, 1.0);
-
-        // Calculate new image size to avoid cropping
         double radians = angle * Math.PI / 180.0;
-        double cos = Math.Abs(Math.Cos(radians));
-        double sin = Math.Abs(Math.Sin(radians));
-        int newWidth = (int)(image.Height * sin + image.Width * cos);
-        int newHeight = (int)(image.Height * cos + image.Width * sin);
+        double cos = Math.Abs(Math.Cos(radians)), sin = Math.Abs(Math.Sin(radians));
+        int newWidth = (int)Math.Round(image.Height * sin + image.Width * cos);
+        int newHeight = (int)Math.Round(image.Height * cos + image.Width * sin);
 
-        // Adjust rotation matrix center
-        rotationMatrix.Set<double>(0, 2, rotationMatrix.Get<double>(0, 2) + (newWidth / 2.0) - center.X);
-        rotationMatrix.Set<double>(1, 2, rotationMatrix.Get<double>(1, 2) + (newHeight / 2.0) - center.Y);
+        m.Set(0, 2, m.Get<double>(0, 2) + newWidth / 2.0 - center.X);
+        m.Set(1, 2, m.Get<double>(1, 2) + newHeight / 2.0 - center.Y);
 
-        // Apply rotation
-        Mat rotated = new Mat();
-        Cv2.WarpAffine(image, rotated, rotationMatrix, new Size(newWidth, newHeight),
-            InterpolationFlags.Linear, BorderTypes.Constant, Scalar.White);
-
-        rotationMatrix.Dispose();
+        var rotated = new Mat();
+        Cv2.WarpAffine(image, rotated, m, new Size(newWidth, newHeight),
+            InterpolationFlags.Cubic, BorderTypes.Constant, Scalar.White);
         return rotated;
     }
 }

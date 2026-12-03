@@ -2,7 +2,7 @@
 
 ## Core Requirements ✅
 
-- [x] .NET 8 Web API
+- [x] .NET 10 Web API
 - [x] Linux-friendly (Dockerfile, systemd service)
 - [x] OpenCV via OpenCvSharp
 - [x] Tesseract OCR (native, offline, LSTM mode)
@@ -79,7 +79,7 @@
 
 ## Deliverables ✅
 
-- [x] Full .NET 8 Web API code
+- [x] Full .NET 10 Web API code
 - [x] OCR pipeline implementation
 - [x] Example request & response (EXAMPLES.md)
 - [x] Linux dependencies notes (README.md)
@@ -104,7 +104,7 @@ Before deployment, verify:
 
 - [ ] Tesseract OCR installed and tessdata path configured
 - [ ] OpenCV libraries available
-- [ ] PDFium libraries installed (for PDF support)
+- [ ] poppler-utils installed (for PDF support)
 - [ ] Language packs installed for required languages
 - [ ] Service starts without errors
 - [ ] POST /api/ocr accepts image files

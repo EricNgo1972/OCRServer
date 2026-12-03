@@ -69,18 +69,20 @@ public sealed class PdfTextExtractor
                 return null;
             }
 
-            var text = NormalizeWhitespace(stdout ?? "");
-            if (text.Length < MinLengthThreshold)
+            // Whitespace is collapsed only for the "is this real text?" check. The returned text keeps
+            // pdftotext's -layout spacing, line breaks and form feeds (page separators).
+            var normalized = NormalizeWhitespace(stdout ?? "");
+            if (normalized.Length < MinLengthThreshold)
                 return null;
 
-            if (!IsMeaningfulText(text))
+            if (!IsMeaningfulText(normalized))
             {
                 _logger.LogDebug("pdftotext text rejected by heuristic (too few words or only numbers), falling back to OCR");
                 return null;
             }
 
-            _logger.LogInformation("PDF text layer extracted ({Length} chars), skipping OCR", text.Length);
-            return text;
+            _logger.LogInformation("PDF text layer extracted ({Length} chars), skipping OCR", normalized.Length);
+            return stdout!.TrimEnd();
         }
         catch (OperationCanceledException)
         {

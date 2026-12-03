@@ -1,31 +1,34 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Runtime.Versioning;
-using Tesseract;
+using System.Globalization;
 
 namespace OCRServer.Ocr;
 
+/// <summary>A recognised word with its bounding box (pixels) and confidence (0-100).</summary>
+public readonly record struct OcrWord(
+    string Text, float Confidence, int Left, int Top, int Width, int Height,
+    int Block, int Paragraph, int Line);
+
+/// <summary>Result of OCR on one image.</summary>
+public sealed record OcrImageResult(string Text, float Confidence, IReadOnlyList<OcrWord> Words);
+
 /// <summary>
-/// Wrapper for Tesseract OCR engine
-/// Thread-safe and stateless
+/// Runs the Tesseract CLI (LSTM engine). Stateless; safe to call concurrently.
 /// </summary>
 public class TesseractRunner
 {
+    public const string DefaultTessdataPath = "/usr/share/tesseract-ocr/5/tessdata";
+
     private readonly string _tessdataPath;
-    private readonly string? _cliTessdataPath;
-    private readonly string _tesseractExecutablePath;
+    private readonly TimeSpan _timeout;
     private readonly ILogger<TesseractRunner> _logger;
 
     public TesseractRunner(IConfiguration configuration, ILogger<TesseractRunner> logger)
     {
-        var configuredPath = configuration["Ocr:TesseractDataPath"] ?? "/usr/share/tesseract-ocr/5/tessdata";
         _logger = logger;
+        _tessdataPath = ResolveTessdataPath(configuration["Ocr:TesseractDataPath"]);
+        _timeout = TimeSpan.FromSeconds(Math.Max(5, configuration.GetValue("Ocr:PageTimeoutSeconds", 120)));
 
-        _tessdataPath = ResolveTessdataPath(configuredPath);
-        _tesseractExecutablePath = ResolveTesseractExecutablePath();
-        _cliTessdataPath = ResolveCliTessdataPath(_tessdataPath);
-
-        // Verify tessdata path exists
         if (!Directory.Exists(_tessdataPath))
         {
             _logger.LogWarning(
@@ -34,382 +37,180 @@ public class TesseractRunner
         }
     }
 
-    private string ResolveTessdataPath(string configuredPath)
+    private string ResolveTessdataPath(string? configuredPath)
     {
-        // Prefer bundled tessdata (copied to output next to the app) so the app works without system Tesseract
+        // Prefer bundled tessdata (copied next to the app) so language packs don't need to be installed.
         var bundledPath = Path.Combine(AppContext.BaseDirectory, "tessdata");
-        if (Directory.Exists(bundledPath))
+        if (Directory.Exists(bundledPath) && Directory.EnumerateFiles(bundledPath, "*.traineddata").Any())
         {
             _logger.LogInformation("Using bundled Tesseract data path: {Path}", bundledPath);
             return bundledPath;
         }
 
-        if (Directory.Exists(configuredPath))
-            return configuredPath;
-
-        // Fallbacks: system installs (Windows) or configured path (Linux)
-        if (OperatingSystem.IsWindows())
-        {
-            var candidates = new List<string?>
-            {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tessdata"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Tesseract-OCR", "tessdata"),
-                Path.Combine(Directory.GetCurrentDirectory(), "tessdata"),
-            };
-
-            foreach (var candidate in candidates)
-            {
-                if (string.IsNullOrWhiteSpace(candidate))
-                    continue;
-
-                if (Directory.Exists(candidate))
-                {
-                    _logger.LogInformation("Using Tesseract data path: {Path}", candidate);
-                    return candidate;
-                }
-            }
-
-            var preferred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tessdata");
-            return string.IsNullOrWhiteSpace(preferred) ? configuredPath : preferred;
-        }
-
-        return configuredPath;
+        return string.IsNullOrWhiteSpace(configuredPath) ? DefaultTessdataPath : configuredPath;
     }
 
-    private string? ResolveCliTessdataPath(string preferredPath)
-    {
-        if (HasCliPdfConfig(preferredPath))
-            return preferredPath;
-
-        if (OperatingSystem.IsWindows())
-        {
-            var executableDirectory = Path.GetDirectoryName(_tesseractExecutablePath);
-            if (!string.IsNullOrWhiteSpace(executableDirectory))
-            {
-                var adjacentTessdata = Path.Combine(executableDirectory, "tessdata");
-                if (HasCliPdfConfig(adjacentTessdata))
-                    return adjacentTessdata;
-            }
-        }
-
-        return Directory.Exists(preferredPath) ? preferredPath : null;
-    }
-
-    private static bool HasCliPdfConfig(string? tessdataPath)
-    {
-        if (string.IsNullOrWhiteSpace(tessdataPath) || !Directory.Exists(tessdataPath))
-            return false;
-
-        var configsPdf = Path.Combine(tessdataPath, "configs", "pdf");
-        var legacyConfigsPdf = Path.Combine(tessdataPath, "tessconfigs", "pdf");
-        var pdfFont = Path.Combine(tessdataPath, "pdf.ttf");
-
-        return (File.Exists(configsPdf) || File.Exists(legacyConfigsPdf)) && File.Exists(pdfFont);
-    }
-
-    private string ResolveTesseractExecutablePath()
-    {
-        if (!OperatingSystem.IsWindows())
-            return "tesseract";
-
-        var candidates = new List<string?>
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Tesseract-OCR", "tesseract.exe"),
-            "tesseract.exe",
-            "tesseract"
-        };
-
-        foreach (var candidate in candidates)
-        {
-            if (string.IsNullOrWhiteSpace(candidate))
-                continue;
-
-            if (candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                if (Path.IsPathRooted(candidate))
-                {
-                    if (File.Exists(candidate))
-                        return candidate;
-                }
-                else
-                {
-                    return candidate;
-                }
-            }
-            else if (!Path.IsPathRooted(candidate))
-                return candidate;
-        }
-
-        return "tesseract.exe";
-    }
+    // Outputs are requested with -c tessedit_create_* rather than config names ("txt", "tsv", "pdf"),
+    // because config files live in tessdata/configs, which the bundled tessdata folder doesn't have.
 
     /// <summary>
-    /// Performs OCR on an encoded image (PNG/JPG/PGM/etc.)
-    /// Returns text and confidence score
+    /// OCR an image file. Produces Tesseract's plain text plus per-word confidence and boxes (TSV) in one pass.
     /// </summary>
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows")]
-    public (string text, float confidence) PerformOcr(byte[] imageBytes, string language)
-        => PerformOcrAsync(imageBytes, language, CancellationToken.None).GetAwaiter().GetResult();
-
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows")]
-    public async Task<(string text, float confidence)> PerformOcrAsync(byte[] imageBytes, string language, CancellationToken cancellationToken)
+    public async Task<OcrImageResult> RecognizeAsync(
+        string imagePath, string language, int pageSegMode, int dpi, CancellationToken cancellationToken)
     {
-        if (imageBytes == null || imageBytes.Length == 0)
-            throw new ArgumentException("Image bytes are empty", nameof(imageBytes));
-
-        if (OperatingSystem.IsLinux())
-        {
-            // On Linux, prefer the CLI to avoid fragile native wrapper filename expectations across distros.
-            // We'll write to a temp file and invoke `tesseract` as an external process.
-            var tempDir = Path.Combine(Path.GetTempPath(), "ocrserver-tesseract", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
-            var tempImg = Path.Combine(tempDir, "input.png");
-            try
-            {
-                await File.WriteAllBytesAsync(tempImg, imageBytes, cancellationToken);
-                return await PerformOcrFileAsync(tempImg, language, cancellationToken);
-            }
-            finally
-            {
-                TryDeleteDirectory(tempDir);
-            }
-        }
-
-        try
-        {
-            using var engine = new TesseractEngine(_tessdataPath, language, EngineMode.LstmOnly);
-            engine.SetVariable("tessedit_char_whitelist", ""); // No character restrictions
-            engine.SetVariable("preserve_interword_spaces", "1");
-
-            using var pix = Pix.LoadFromMemory(imageBytes);
-            using var page = engine.Process(pix);
-
-            string text = page.GetText();
-            float confidence = page.GetMeanConfidence() / 100.0f; // Convert to 0.0-1.0 range
-
-            _logger.LogDebug("OCR completed: {Length} characters, confidence: {Confidence:F2}", 
-                text.Length, confidence);
-
-            return (text, confidence);
-        }
-        catch (BadImageFormatException ex)
-        {
-            // Pix couldn't decode the bytes (not a supported image format)
-            throw new InvalidOperationException($"OCR failed: Tesseract could not decode the image bytes ({ex.Message}). Ensure the input is a supported image (PNG/JPG/PGM/PPM).", ex);
-        }
-        catch (Win32Exception ex)
-        {
-            // Some native dependency is missing (libtesseract/leptonica)
-            throw new InvalidOperationException($"OCR failed due to missing native dependency: {ex.Message}. Ensure Tesseract + Leptonica system libraries are installed.", ex);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "OCR failed for language: {Language}, tessdata path: {TessdataPath}", language, _tessdataPath);
-
-            var pathExists = Directory.Exists(_tessdataPath);
-            var hint = pathExists
-                ? $"Tessdata path exists but may be missing '{language}.traineddata'. Add the language data file to {_tessdataPath}"
-                : $"Tessdata path not found: {_tessdataPath}. Install Tesseract (e.g. https://github.com/UB-Mannheim/tesseract/wiki) or set Ocr:TesseractDataPath in appsettings to a folder containing .traineddata files.";
-
-            throw new InvalidOperationException($"OCR processing failed: {ex.Message}. {hint}", ex);
-        }
-    }
-
-    /// <summary>
-    /// Performs OCR on an image file path (PNG/JPG/PGM/etc.)
-    /// </summary>
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows")]
-    public (string text, float confidence) PerformOcrFile(string imagePath, string language)
-        => PerformOcrFileAsync(imagePath, language, CancellationToken.None).GetAwaiter().GetResult();
-
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows")]
-    public async Task<(string text, float confidence)> PerformOcrFileAsync(string imagePath, string language, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(imagePath))
-            throw new ArgumentException("Image path is required", nameof(imagePath));
-
         if (!File.Exists(imagePath))
             throw new FileNotFoundException("Image file not found", imagePath);
 
-        if (OperatingSystem.IsLinux())
+        var workDir = Path.Combine(Path.GetTempPath(), "ocrserver-tesseract", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workDir);
+        try
         {
-            // Linux: call `tesseract` CLI for maximum compatibility with distro packaging.
-            // Confidence is not available from plain-text output; we return 0.0 for now.
-            var result = await RunTesseractCliAsync(imagePath, language, dpi: 300, cancellationToken);
-            return (result, 0.0f);
+            const string outputBase = "out";
+            await RunTesseractAsync(
+                imagePath, outputBase, language, dpi,
+                extraArgs:
+                [
+                    "--oem", "1", "--psm", pageSegMode.ToString(CultureInfo.InvariantCulture),
+                    "-c", "tessedit_create_txt=1", "-c", "tessedit_create_tsv=1",
+                ],
+                workDir, cancellationToken);
+
+            var text = await File.ReadAllTextAsync(Path.Combine(workDir, outputBase + ".txt"), cancellationToken);
+            var tsv = await File.ReadAllLinesAsync(Path.Combine(workDir, outputBase + ".tsv"), cancellationToken);
+            var words = ParseTsv(tsv);
+
+            // Mean word confidence, 0.0-1.0. Blank pages score 0.
+            var confidence = words.Count > 0 ? words.Average(w => w.Confidence) / 100f : 0f;
+            return new OcrImageResult(text.TrimEnd(), confidence, words);
         }
-
-        return await Task.Run(() =>
+        finally
         {
-            using var engine = new TesseractEngine(_tessdataPath, language, EngineMode.LstmOnly);
-            engine.SetVariable("tessedit_char_whitelist", "");
-            engine.SetVariable("preserve_interword_spaces", "1");
-
-            using var pix = Pix.LoadFromFile(imagePath);
-            using var page = engine.Process(pix);
-
-            string text = page.GetText();
-            float confidence = page.GetMeanConfidence() / 100.0f;
-
-            return (text, confidence);
-        }, cancellationToken);
+            TryDeleteDirectory(workDir);
+        }
     }
 
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows")]
-    public async Task GenerateSearchablePdfAsync(string imagePath, string language, string outputPdfPath, CancellationToken cancellationToken)
+    /// <summary>
+    /// Produces a single-page searchable PDF (image + invisible text layer).
+    /// </summary>
+    public async Task GenerateSearchablePdfAsync(
+        string imagePath, string language, string outputPdfPath, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(imagePath))
-            throw new ArgumentException("Image path is required", nameof(imagePath));
-
-        if (string.IsNullOrWhiteSpace(outputPdfPath))
-            throw new ArgumentException("Output PDF path is required", nameof(outputPdfPath));
-
         if (!File.Exists(imagePath))
             throw new FileNotFoundException("Image file not found", imagePath);
 
         var outputDirectory = Path.GetDirectoryName(outputPdfPath);
         if (string.IsNullOrWhiteSpace(outputDirectory))
             throw new ArgumentException("Output PDF path must include a directory.", nameof(outputPdfPath));
-
         Directory.CreateDirectory(outputDirectory);
 
-        var outputBase = Path.GetFileNameWithoutExtension(outputPdfPath);
-        await RunTesseractCliAsync(
-            imagePath,
-            language,
-            dpi: 300,
-            outputBase,
-            outputFormat: "pdf",
-            workingDirectory: outputDirectory,
-            cancellationToken);
+        await RunTesseractAsync(
+            imagePath, Path.GetFileNameWithoutExtension(outputPdfPath), language, dpi: 300,
+            extraArgs: ["--oem", "1", "-c", "tessedit_create_pdf=1"],
+            outputDirectory, cancellationToken);
 
-        if (File.Exists(outputPdfPath))
-            return;
-
-        var expectedBaseName = Path.GetFileNameWithoutExtension(outputPdfPath);
-        var discoveredPdf = Directory
-            .EnumerateFiles(outputDirectory, "*.pdf", SearchOption.TopDirectoryOnly)
-            .FirstOrDefault(path => string.Equals(
-                Path.GetFileNameWithoutExtension(path),
-                expectedBaseName,
-                StringComparison.OrdinalIgnoreCase));
-
-        if (!string.IsNullOrWhiteSpace(discoveredPdf))
-        {
-            if (!string.Equals(discoveredPdf, outputPdfPath, StringComparison.OrdinalIgnoreCase))
-                File.Move(discoveredPdf, outputPdfPath, overwrite: true);
-
-            return;
-        }
-
-        var discoveredFiles = string.Join(", ", Directory.EnumerateFiles(outputDirectory, "*", SearchOption.TopDirectoryOnly).Select(Path.GetFileName));
-        throw new InvalidOperationException($"Tesseract completed but did not produce expected PDF output: {outputPdfPath}. Files found: {discoveredFiles}");
+        if (!File.Exists(outputPdfPath))
+            throw new InvalidOperationException($"Tesseract completed but did not produce expected PDF output: {outputPdfPath}");
     }
 
     /// <summary>
-    /// Linux-only: runs `tesseract` external process and returns extracted text.
+    /// Parses Tesseract TSV. Columns: level page_num block_num par_num line_num word_num left top width height conf text.
+    /// Only word rows (level 5) with a real confidence and non-blank text are kept.
     /// </summary>
-    private async Task<string> RunTesseractCliAsync(
-        string imagePath,
-        string language,
-        int dpi,
-        CancellationToken cancellationToken)
-        => await RunTesseractCliAsync(
-            imagePath,
-            language,
-            dpi,
-            outputBaseOrStdout: "stdout",
-            outputFormat: null,
-            workingDirectory: null,
-            cancellationToken);
+    internal static List<OcrWord> ParseTsv(IEnumerable<string> lines)
+    {
+        var words = new List<OcrWord>();
+        foreach (var line in lines.Skip(1))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length < 12 || cols[0] != "5")
+                continue;
 
-    private async Task<string> RunTesseractCliAsync(
-        string imagePath,
-        string language,
-        int dpi,
-        string outputBaseOrStdout,
-        string? outputFormat,
-        string? workingDirectory,
-        CancellationToken cancellationToken)
+            var text = cols[11];
+            if (string.IsNullOrWhiteSpace(text))
+                continue;
+
+            if (!float.TryParse(cols[10], NumberStyles.Float, CultureInfo.InvariantCulture, out var conf) || conf < 0)
+                continue;
+
+            words.Add(new OcrWord(
+                text, conf,
+                Left: ParseInt(cols[6]), Top: ParseInt(cols[7]), Width: ParseInt(cols[8]), Height: ParseInt(cols[9]),
+                Block: ParseInt(cols[2]), Paragraph: ParseInt(cols[3]), Line: ParseInt(cols[4])));
+        }
+        return words;
+
+        static int ParseInt(string s) => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : 0;
+    }
+
+    private async Task RunTesseractAsync(
+        string imagePath, string outputBase, string language, int dpi,
+        string[] extraArgs, string workingDirectory, CancellationToken cancellationToken)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = _tesseractExecutablePath,
+            FileName = "tesseract",
             UseShellExecute = false,
-            RedirectStandardOutput = outputBaseOrStdout == "stdout",
+            RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-            WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? Environment.CurrentDirectory : workingDirectory
+            WorkingDirectory = workingDirectory,
         };
 
         psi.ArgumentList.Add(imagePath);
-        psi.ArgumentList.Add(outputBaseOrStdout);
+        psi.ArgumentList.Add(outputBase);
         psi.ArgumentList.Add("-l");
         psi.ArgumentList.Add(language);
         psi.ArgumentList.Add("--dpi");
-        psi.ArgumentList.Add(dpi.ToString());
-
-        if (Directory.Exists(_cliTessdataPath))
+        psi.ArgumentList.Add(dpi.ToString(CultureInfo.InvariantCulture));
+        if (Directory.Exists(_tessdataPath))
         {
             psi.ArgumentList.Add("--tessdata-dir");
-            psi.ArgumentList.Add(_cliTessdataPath!);
+            psi.ArgumentList.Add(_tessdataPath);
         }
+        foreach (var arg in extraArgs)
+            psi.ArgumentList.Add(arg);
 
-        if (!string.IsNullOrWhiteSpace(outputFormat))
-            psi.ArgumentList.Add(outputFormat);
-
-        using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        using var proc = new Process { StartInfo = psi };
         try
         {
-            if (!proc.Start())
-                throw new InvalidOperationException("Failed to start tesseract process.");
+            proc.Start();
         }
         catch (Win32Exception ex)
         {
-            var hint = OperatingSystem.IsWindows()
-                ? "tesseract CLI was not found. Install Tesseract OCR for Windows and ensure tesseract.exe is available at C:\\Program Files\\Tesseract-OCR\\tesseract.exe or on PATH."
-                : "tesseract CLI was not found. Install it (Ubuntu/Debian: `sudo apt-get install -y tesseract-ocr`).";
-
             throw new InvalidOperationException(
-                hint,
-                ex);
+                "tesseract CLI was not found. Install it (Ubuntu/Debian: `sudo apt-get install -y tesseract-ocr`).", ex);
         }
 
-        Task<string>? stdoutTask = psi.RedirectStandardOutput
-            ? proc.StandardOutput.ReadToEndAsync(cancellationToken)
-            : null;
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+        // Per-page time limit: a pathological page (heavy noise, huge image) must not tie up a worker.
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_timeout);
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
 
         try
         {
-            await proc.WaitForExitAsync(cancellationToken);
+            await proc.WaitForExitAsync(timeoutCts.Token);
         }
         catch (OperationCanceledException)
         {
             TryKill(proc);
+            if (!cancellationToken.IsCancellationRequested)
+                throw new TimeoutException($"tesseract did not finish within {_timeout.TotalSeconds:F0}s for one page.");
             throw;
         }
 
-        var stdout = stdoutTask == null ? "" : await stdoutTask;
+        await stdoutTask;
         var stderr = await stderrTask;
 
         if (proc.ExitCode != 0)
         {
-            var hint = Directory.Exists(_tessdataPath)
-                ? $"Verify language data exists under `{_tessdataPath}` (e.g. `{language}.traineddata`)."
-                : "Verify tessdata is installed and/or set `Ocr:TesseractDataPath` to a folder containing .traineddata files.";
-
-            throw new InvalidOperationException($"tesseract failed with exit code {proc.ExitCode}. {hint} stderr: {Trim(stderr)}");
+            throw new InvalidOperationException(
+                $"tesseract failed with exit code {proc.ExitCode}. Verify `{language}.traineddata` exists under `{_tessdataPath}`. stderr: {Trim(stderr)}");
         }
-
-        return stdout ?? "";
     }
+
     private static void TryKill(Process proc)
     {
         try

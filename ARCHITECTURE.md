@@ -37,6 +37,8 @@ Input Image (PNG/JPG/PDF)
     ↓
 Grayscale Conversion
     ↓
+[Photo] Page detection → crop + perspective flatten
+    ↓
 Profile Selection:
   - scan: Full pipeline
   - photo: Enhanced contrast
@@ -53,27 +55,47 @@ Adaptive Threshold
 Tesseract OCR (LSTM Mode)
     ↓
 Text Extraction + Confidence Score
+    ↓
+Layout Text (rows/columns rebuilt from word positions)
 ```
+
+PDFs with a meaningful embedded text layer skip OCR entirely (`pdftotext`, confidence 1.0).
 
 ### Profile Details
 
-**scan** (default):
-- CLAHE clipLimit: 2.0, tileGridSize: 8x8
-- Bilateral filter: d=9, sigmaColor=75, sigmaSpace=75
-- Full deskew correction
-- Adaptive threshold: blockSize=11, C=2
+Threshold sizes assume ~300 DPI input (PDFs are rendered at 300 DPI).
 
-**photo**:
-- CLAHE clipLimit: 3.0, tileGridSize: 8x8 (stronger)
-- Same noise reduction
-- Full deskew correction
-- Same adaptive threshold
+| Step | scan (default) | photo | fast |
+|---|---|---|---|
+| Page crop (photos with background) | yes | yes | no |
+| CLAHE | clip 2.0, 8x8 tiles | clip 3.0, 8x8 tiles | clip 2.0, 4x4 tiles |
+| Noise reduction | bilateral d=9, σ=75 | bilateral d=11, σ=90 | median 3x3 |
+| Deskew | yes | yes | no |
+| Adaptive threshold (Gaussian) | block 31, C=15 | block 41, C=12 | block 31, C=15 |
+| Speckle removal (blobs ≤ 6 px) | yes | yes | yes |
 
-**fast**:
-- CLAHE clipLimit: 2.0, tileGridSize: 4x4 (smaller tiles)
-- No noise reduction
-- No deskew
-- Same adaptive threshold
+Values live in `ProfileSettings` (`Models/ProcessingProfile.cs`).
+
+**Images** are decoded with OpenCV (type detected from content; EXIF orientation applied) and scaled so the
+longest side is at most `Ocr:MaxImageSide` (4500 px, about 400 DPI for a letter page photo).
+
+**Page crop** (`PageCropper`) finds the sheet of paper in a photo: Otsu mask of the bright region, largest
+contour, four-corner outline, perspective warp to a flat rectangle. It is skipped when there is no clear sheet:
+region under 20% or over 95% of the photo, touching two or more sides of the frame (a page that already fills
+the photo), not four corners, or filling under 80% of its outline.
+
+Tested and rejected: dividing out the background brightness to remove shadows. It helped one real phone photo
+slightly but amplified noise in dim areas and wrecked noisy low-light images. Giving Tesseract the grayscale
+image instead of the binarised one was also worse on small print.
+
+**Deskew** uses the projection-profile method on a ~1000 px wide copy: adaptive threshold (handles uneven
+light), speck removal, then for each candidate angle (±15°, 1° steps, refined to 0.1°) the row-by-row ink
+totals are computed; the angle where text rows and gaps alternate most sharply wins. Works for layouts made
+of short pieces (invoice columns, labels). No correction under 0.3°, or when no angle stands out (blank
+page, picture, heavy noise).
+
+**Confidence** is the mean Tesseract word confidence (TSV output, words with conf ≥ 0) divided by 100.
+The overall value is weighted by word count, so blank pages don't pull it down.
 
 ## Component Responsibilities
 
@@ -96,28 +118,27 @@ Text Extraction + Confidence Score
 - Memory management (Mat disposal)
 
 ### DeskewHelper
-- Skew angle detection (HoughLinesP)
+- Skew angle detection (projection profile)
 - Image rotation correction
 - Handles edge cases (no lines found, small angles)
 
 ### TesseractRunner
-- Tesseract engine initialization
-- Mat to Pix conversion
-- OCR execution (LSTM mode)
-- Confidence score extraction
+- Runs the Tesseract CLI (`--oem 1`, LSTM) on the preprocessed PNG
+- Writes plain text and TSV in one pass; TSV gives word boxes and confidences
+- Per-page timeout (`Ocr:PageTimeoutSeconds`)
+- Searchable PDF output for `/api/ocr/pdf`
 
 ## Thread Safety
 
 All components are designed to be thread-safe:
 - Stateless services (no shared mutable state)
-- TesseractEngine created per request (not reused)
+- Each Tesseract run is a separate process with its own temp folder
 - OpenCV Mat objects are not shared
 - No static mutable state
 
 ## Memory Management
 
 - OpenCV Mat objects are disposed explicitly
-- Bitmaps are disposed after conversion
 - Streams are properly closed
 - Large files processed in chunks (PDF pages)
 
@@ -143,7 +164,7 @@ All components are designed to be thread-safe:
 ## Performance Considerations
 
 - Async/await for I/O operations
-- Task.Run for CPU-intensive preprocessing
+- PDF pages processed with bounded parallelism (`Ocr:MaxParallelPages`)
 - Cancellation token support
 - Processing time logged per request
 - No blocking operations
@@ -168,11 +189,10 @@ All components are designed to be thread-safe:
 ## Deployment Considerations
 
 ### Linux Dependencies
-- Tesseract OCR 5.x
-- Tesseract language packs
-- OpenCV runtime libraries
-- Poppler (poppler-utils package, for PDF support via pdftoppm)
-- libgdiplus (for System.Drawing)
+- .NET 10 ASP.NET Core runtime
+- Tesseract OCR 5.x CLI (`tesseract-ocr`); language data is bundled in `tessdata/`
+- Poppler (`poppler-utils`: pdftoppm, pdftotext, pdfinfo, pdfunite)
+- `libatomic1` (OpenCvSharp slim native runtime; ships with the app)
 
 ### Resource Requirements
 - CPU: Multi-core recommended for parallel requests
@@ -205,3 +225,15 @@ All components are designed to be thread-safe:
    - Memory usage
    - CPU utilization
    - Request queue depth
+
+## Layout Text
+
+`layoutText` is built by `LayoutTextBuilder` from Tesseract's word boxes (TSV):
+
+1. Words are grouped into rows by vertical centre (same row if within half a line height).
+2. Each word is placed at the column `(left - pageLeftMargin) / medianCharWidth`, padded with spaces.
+3. A vertical gap over 1.5 line heights becomes a blank line, so title, header, lines and footer stay
+   visibly separated.
+
+Tesseract's own `text` follows its block segmentation, which on invoices often reads column by column and
+separates item descriptions from their quantities and amounts. `layoutText` is the field to give an LLM.
