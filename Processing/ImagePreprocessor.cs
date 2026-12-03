@@ -35,10 +35,14 @@ public class ImagePreprocessor
 
         Mat gray = ToGrayscale(image);
 
-        if (settings.CropPage && _pageCropper.TryCropPage(gray) is { } page)
+        // Document image first: a page found in a photo is cut out, flattened and resampled to the
+        // target DPI; otherwise the whole image is taken as the page and only ever scaled down to it.
+        var document = settings.CropPage ? _pageCropper.TryCropPage(gray) : null;
+        document ??= _pageCropper.LimitToTargetDpi(gray);
+        if (document != null)
         {
             gray.Dispose();
-            gray = page;
+            gray = document;
         }
 
         using var _ = gray;

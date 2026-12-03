@@ -79,8 +79,21 @@ Values live in `ProfileSettings` (`Models/ProcessingProfile.cs`).
 **Images** are decoded with OpenCV (type detected from content; EXIF orientation applied) and scaled so the
 longest side is at most `Ocr:MaxImageSide` (4500 px, about 400 DPI for a letter page photo).
 
-**Page crop** (`PageCropper`) finds the sheet of paper in a photo: Otsu mask of the bright region, largest
-contour, four-corner outline, perspective warp to a flat rectangle. It is skipped when there is no clear sheet:
+**Page crop** (`PageCropper`) turns a photo into a document image: it finds the sheet of paper, warps it to a
+flat rectangle and resamples it to `Ocr:TargetDpi` (300; the page's short side is taken as `Ocr:PageWidthInches`).
+Two detectors, first match wins:
+1. **Edge detection** (Canny, low thresholds, dilated): the page outline. Works when paper and desk are close in
+   brightness or the paper is darker than the desk.
+2. **Brightness** (Otsu mask of the bright region): fallback for textured surfaces (wood, stone) where edges are
+   everywhere and no clean outline stands out.
+
+A candidate is accepted only if it looks like a sheet: 20–95% of the photo, not running off two or more sides of the
+frame, four corners, filling at least 80% of its outline, and paper-shaped (long/short side 1.15–1.8: Letter, A4,
+Legal). The shape check stops a table box printed on the page being taken for the page.
+
+When no page is found, the whole image is taken as the page (a scan saved as an image, or a tightly cropped photo):
+its short side is treated as the paper width and it is scaled **down** to the target DPI, never up, so receipts and
+small images are not enlarged. It is skipped when there is no clear sheet:
 region under 20% or over 95% of the photo, touching two or more sides of the frame (a page that already fills
 the photo), not four corners, or filling under 80% of its outline.
 

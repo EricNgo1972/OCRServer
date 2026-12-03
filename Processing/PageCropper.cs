@@ -24,6 +24,12 @@ public class PageCropper
     /// <summary>The region must fill at least this share of its four-corner outline (shadows bite into it).</summary>
     private const double MinRectangularity = 0.80;
 
+    /// <summary>
+    /// Accepted page shapes (long side / short side): Letter 1.29, A4 1.41, Legal 1.65. Rejects boxes
+    /// printed on the page (tables, panels), which are much wider than tall, and long receipts.
+    /// </summary>
+    private const double MinPageRatio = 1.15, MaxPageRatio = 1.8;
+
     /// <summary>Within this share of the image size from an edge counts as touching the frame.</summary>
     private const double EdgeMargin = 0.01;
 
@@ -38,6 +44,24 @@ public class PageCropper
         _pageWidthInches = Math.Clamp(configuration.GetValue("Ocr:PageWidthInches", 8.5), 2.0, 17.0);
     }
 
+    /// <summary>
+    /// For an image that already is the page (scan saved as JPG/PNG, tightly cropped photo): treats its
+    /// short side as the paper width and scales it DOWN to the target DPI. Never enlarges, so a receipt or
+    /// a small image (which would look like a low-DPI page) is left as it is. Returns null when no change.
+    /// </summary>
+    public Mat? LimitToTargetDpi(Mat gray)
+    {
+        double dpi = Math.Min(gray.Width, gray.Height) / _pageWidthInches;
+        if (dpi <= _targetDpi * 1.05)
+            return null;
+
+        double scale = _targetDpi / dpi;
+        var resized = new Mat();
+        Cv2.Resize(gray, resized, new Size(), scale, scale, InterpolationFlags.Area);
+        _logger.LogDebug("Full-frame image: {Dpi:F0} DPI -> {Target} DPI ({W}x{H})", dpi, _targetDpi, resized.Width, resized.Height);
+        return resized;
+    }
+
     public Mat? TryCropPage(Mat gray)
     {
         double scale = Math.Min(1.0, (double)WorkingSide / Math.Max(gray.Width, gray.Height));
@@ -45,7 +69,7 @@ public class PageCropper
         Cv2.Resize(gray, small, new Size(), scale, scale, InterpolationFlags.Area);
         Cv2.GaussianBlur(small, small, new Size(5, 5), 0);
 
-        var quad = FindByBrightness(small) ?? FindByEdges(small);
+        var quad = FindByEdges(small) ?? FindByBrightness(small);
         if (quad == null)
             return null;
 
@@ -101,16 +125,19 @@ public class PageCropper
     /// <summary>Paper outline from Canny edges; the largest valid four-corner outline wins.</summary>
     private Point[]? FindByEdges(Mat small)
     {
+        // Low thresholds: a white page on a light desk differs by only ~10-20 grey levels at its edge.
+        // Texture and text inside the page also produce edges, but only the outer outline is used.
         using var edges = new Mat();
-        Cv2.Canny(small, edges, 50, 150);
-        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(5, 5));
-        Cv2.Dilate(edges, edges, kernel); // close small gaps in the page outline
+        Cv2.Canny(small, edges, 15, 45);
+        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(7, 7));
+        Cv2.Dilate(edges, edges, kernel); // close gaps in the page outline
 
         Cv2.FindContours(edges, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
         string reason = "no contours";
         foreach (var contour in contours.OrderByDescending(c => Cv2.ContourArea(Cv2.ConvexHull(c))).Take(5))
         {
-            var quad = ToPageQuad(Cv2.ConvexHull(contour), small.Size(), out reason);
+            var quad = ToPageQuad(Cv2.ConvexHull(contour), small.Size(), out var why);
+            if (reason == "no contours") reason = why; // report why the largest candidate was rejected
             if (quad != null)
             {
                 _logger.LogDebug("Page found by edge detection");
@@ -158,6 +185,14 @@ public class PageCropper
         if (fill < MinRectangularity)
         {
             reason = $"fills {fill:P0} of its outline";
+            return null;
+        }
+
+        var rect = Cv2.MinAreaRect(approx);
+        double ratio = Math.Max(rect.Size.Width, rect.Size.Height) / Math.Max(1, Math.Min(rect.Size.Width, rect.Size.Height));
+        if (ratio < MinPageRatio || ratio > MaxPageRatio)
+        {
+            reason = $"shape {ratio:F2}:1 is not a page";
             return null;
         }
 
