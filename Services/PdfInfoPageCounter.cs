@@ -20,9 +20,6 @@ public sealed class PdfInfoPageCounter
     {
         if (pdfFile == null) throw new ArgumentNullException(nameof(pdfFile));
 
-        if (OperatingSystem.IsWindows())
-            return await GetPageCountWithPdfPigAsync(pdfFile, cancellationToken);
-
         var tempRoot = Path.Combine(Path.GetTempPath(), "ocrserver-pdfinfo", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
         var pdfPath = Path.Combine(tempRoot, "input.pdf");

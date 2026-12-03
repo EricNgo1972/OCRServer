@@ -3,175 +3,134 @@ using OCRServer.Models;
 
 namespace OCRServer.Processing;
 
+public sealed record PreprocessResult(Mat Image, double DeskewAngle) : IDisposable
+{
+    public void Dispose() => Image.Dispose();
+}
+
 /// <summary>
-/// Image preprocessing pipeline for OCR
-/// Implements deterministic preprocessing steps:
-/// Grayscale → CLAHE → Noise Reduction → Deskew → Adaptive Threshold
+/// Image preprocessing pipeline for OCR. Deterministic:
+/// Grayscale → [page crop] → CLAHE → Noise Reduction → Deskew → Adaptive Threshold → Speckle removal
+/// Steps are switched on/off and tuned per profile (see <see cref="ProfileSettings"/>).
 /// </summary>
 public class ImagePreprocessor
 {
     private readonly DeskewHelper _deskewHelper;
+    private readonly PageCropper _pageCropper;
     private readonly ILogger<ImagePreprocessor> _logger;
 
-    public ImagePreprocessor(DeskewHelper deskewHelper, ILogger<ImagePreprocessor> logger)
+    public ImagePreprocessor(DeskewHelper deskewHelper, PageCropper pageCropper, ILogger<ImagePreprocessor> logger)
     {
         _deskewHelper = deskewHelper;
+        _pageCropper = pageCropper;
         _logger = logger;
     }
 
-    /// <summary>
-    /// Preprocesses image according to the specified profile
-    /// </summary>
-    public Mat Preprocess(Mat image, ProcessingProfile profile)
+    public PreprocessResult Preprocess(Mat image, ProcessingProfile profile)
     {
         if (image.Empty())
             throw new ArgumentException("Input image is empty", nameof(image));
 
-        Mat processed = image.Clone();
+        var settings = ProfileSettings.For(profile);
 
-        try
+        Mat gray = ToGrayscale(image);
+
+        if (settings.CropPage && _pageCropper.TryCropPage(gray) is { } page)
         {
-            // Step 1: Convert to grayscale
-            processed = ConvertToGrayscale(processed);
-
-            // Step 2: Apply profile-specific preprocessing
-            switch (profile)
-            {
-                case ProcessingProfile.Scan:
-                    processed = PreprocessScan(processed);
-                    break;
-                case ProcessingProfile.Photo:
-                    processed = PreprocessPhoto(processed);
-                    break;
-                case ProcessingProfile.Fast:
-                    processed = PreprocessFast(processed);
-                    break;
-            }
-
-            return processed;
+            gray.Dispose();
+            gray = page;
         }
-        catch (Exception ex)
+
+        using var _ = gray;
+        using var contrasted = ApplyClahe(gray, settings.ClaheClipLimit, settings.ClaheTileSize);
+        using var denoised = settings.Denoise
+            ? ReduceNoise(contrasted, settings.BilateralDiameter, settings.BilateralSigma)
+            : contrasted.Clone();
+        if (settings.MedianKernel > 1)
+            Cv2.MedianBlur(denoised, denoised, settings.MedianKernel | 1);
+
+        double angle = 0;
+        Mat straightened;
+        if (settings.Deskew)
         {
-            _logger.LogError(ex, "Error during image preprocessing");
-            processed.Dispose();
-            throw;
+            angle = _deskewHelper.DetectSkewAngle(denoised);
+            straightened = _deskewHelper.Deskew(denoised, angle);
+        }
+        else
+        {
+            straightened = denoised.Clone();
+        }
+
+        using (straightened)
+        {
+            var binary = ApplyAdaptiveThreshold(straightened, settings.ThresholdBlockSize, settings.ThresholdC);
+            RemoveSpeckles(binary, settings.SpeckleMaxArea);
+            _logger.LogDebug("Preprocessed with profile {Profile}: deskew {Angle:F2}°", profile, angle);
+            return new PreprocessResult(binary, angle);
         }
     }
 
-    /// <summary>
-    /// Converts image to grayscale
-    /// </summary>
-    private Mat ConvertToGrayscale(Mat image)
+    private static Mat ToGrayscale(Mat image)
     {
         if (image.Channels() == 1)
             return image.Clone();
 
-        Mat gray = new Mat();
-        Cv2.CvtColor(image, gray, ColorConversionCodes.BGR2GRAY);
+        var gray = new Mat();
+        Cv2.CvtColor(image, gray, image.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
         return gray;
     }
 
-    /// <summary>
-    /// Full preprocessing pipeline for scanned documents
-    /// </summary>
-    private Mat PreprocessScan(Mat image)
+    private static Mat ApplyClahe(Mat image, double clipLimit, int tileSize)
     {
-        // CLAHE (Contrast Limited Adaptive Histogram Equalization)
-        Mat clahe = ApplyClahe(image);
-
-        // Noise reduction
-        Mat denoised = ReduceNoise(clahe);
-        clahe.Dispose();
-
-        // Deskew
-        double angle = _deskewHelper.DetectSkewAngle(denoised);
-        Mat deskewed = _deskewHelper.Deskew(denoised, angle);
-        denoised.Dispose();
-
-        // Adaptive threshold
-        Mat thresholded = ApplyAdaptiveThreshold(deskewed);
-        deskewed.Dispose();
-
-        return thresholded;
-    }
-
-    /// <summary>
-    /// Preprocessing for photos (stronger contrast + deskew)
-    /// </summary>
-    private Mat PreprocessPhoto(Mat image)
-    {
-        // Stronger CLAHE for photos
-        Mat clahe = ApplyClahe(image, clipLimit: 3.0, tileGridSize: new Size(8, 8));
-
-        // Noise reduction
-        Mat denoised = ReduceNoise(clahe);
-        clahe.Dispose();
-
-        // Deskew (photos often have more skew)
-        double angle = _deskewHelper.DetectSkewAngle(denoised);
-        Mat deskewed = _deskewHelper.Deskew(denoised, angle);
-        denoised.Dispose();
-
-        // Adaptive threshold
-        Mat thresholded = ApplyAdaptiveThreshold(deskewed);
-        deskewed.Dispose();
-
-        return thresholded;
-    }
-
-    /// <summary>
-    /// Minimal preprocessing for fast processing
-    /// </summary>
-    private Mat PreprocessFast(Mat image)
-    {
-        // Only basic contrast normalization
-        Mat clahe = ApplyClahe(image, clipLimit: 2.0, tileGridSize: new Size(4, 4));
-
-        // Simple threshold
-        Mat thresholded = ApplyAdaptiveThreshold(clahe);
-        clahe.Dispose();
-
-        return thresholded;
-    }
-
-    /// <summary>
-    /// Applies CLAHE (Contrast Limited Adaptive Histogram Equalization)
-    /// </summary>
-    private Mat ApplyClahe(Mat image, double clipLimit = 2.0, Size? tileGridSize = null)
-    {
-        tileGridSize ??= new Size(8, 8);
-
-        using var clahe = Cv2.CreateCLAHE(clipLimit: clipLimit, tileGridSize: tileGridSize.Value);
-        Mat result = new Mat();
+        using var clahe = Cv2.CreateCLAHE(clipLimit, new Size(tileSize, tileSize));
+        var result = new Mat();
         clahe.Apply(image, result);
         return result;
     }
 
-    /// <summary>
-    /// Reduces noise using bilateral filter
-    /// </summary>
-    private Mat ReduceNoise(Mat image)
+    private static Mat ReduceNoise(Mat image, int diameter, double sigma)
     {
-        Mat denoised = new Mat();
-        Cv2.BilateralFilter(image, denoised, d: 9, sigmaColor: 75, sigmaSpace: 75);
-        return denoised;
+        var result = new Mat();
+        Cv2.BilateralFilter(image, result, diameter, sigma, sigma);
+        return result;
     }
 
     /// <summary>
-    /// Applies adaptive thresholding
+    /// Removes isolated black specks left by thresholding a noisy background. Speckle makes
+    /// Tesseract slow and adds junk characters. Only tiny unconnected blobs are removed, so thin
+    /// strokes that belong to a letter survive (a morphological open/close would erode them).
     /// </summary>
-    private Mat ApplyAdaptiveThreshold(Mat image)
+    private static void RemoveSpeckles(Mat binary, int maxArea)
     {
-        Mat thresholded = new Mat();
-        Cv2.AdaptiveThreshold(
-            image,
-            thresholded,
-            maxValue: 255,
-            adaptiveMethod: AdaptiveThresholdTypes.GaussianC,
-            thresholdType: ThresholdTypes.Binary,
-            blockSize: 11,
-            c: 2
-        );
-        return thresholded;
+        using var inverted = new Mat();
+        Cv2.BitwiseNot(binary, inverted); // text -> white for connected components
+        using var labels = new Mat();
+        using var stats = new Mat();
+        using var centroids = new Mat();
+        int count = Cv2.ConnectedComponentsWithStats(inverted, labels, stats, centroids, PixelConnectivity.Connectivity8, MatType.CV_32S);
+
+        // Label 0 is the background. Specks are tiny, so only their bounding boxes are visited.
+        for (int i = 1; i < count; i++)
+        {
+            if (stats.Get<int>(i, (int)ConnectedComponentsTypes.Area) > maxArea)
+                continue;
+
+            int left = stats.Get<int>(i, (int)ConnectedComponentsTypes.Left);
+            int top = stats.Get<int>(i, (int)ConnectedComponentsTypes.Top);
+            int width = stats.Get<int>(i, (int)ConnectedComponentsTypes.Width);
+            int height = stats.Get<int>(i, (int)ConnectedComponentsTypes.Height);
+            for (int y = top; y < top + height; y++)
+                for (int x = left; x < left + width; x++)
+                    if (labels.At<int>(y, x) == i)
+                        binary.Set<byte>(y, x, 255);
+        }
+    }
+
+    private static Mat ApplyAdaptiveThreshold(Mat image, int blockSize, double c)
+    {
+        if (blockSize % 2 == 0) blockSize++;
+        var result = new Mat();
+        Cv2.AdaptiveThreshold(image, result, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, blockSize, c);
+        return result;
     }
 }

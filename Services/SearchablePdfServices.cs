@@ -27,50 +27,9 @@ public sealed class LinuxSearchablePdfService : ISearchablePdfService
 
     public async Task<SearchablePdfResult> CreateAsync(OcrRequest request, CancellationToken cancellationToken = default)
     {
-        if (!OperatingSystem.IsLinux())
-            throw new NotSupportedException("LinuxSearchablePdfService can only run on Linux.");
-
         return await SearchablePdfServiceHelpers.CreateAsync(
             request,
             async pdfBytes => await _pdfRenderer.RenderToGrayImagesAsync(pdfBytes, dpi: 300, cancellationToken),
-            _textLayerDetector,
-            _pdfMergeService,
-            _tesseractRunner,
-            _logger,
-            cancellationToken);
-    }
-}
-
-public sealed class WindowsSearchablePdfService : ISearchablePdfService
-{
-    private readonly PdfTextLayerDetector _textLayerDetector;
-    private readonly WindowsPdfPageImageRenderer _pdfRenderer;
-    private readonly PdfMergeService _pdfMergeService;
-    private readonly TesseractRunner _tesseractRunner;
-    private readonly ILogger<WindowsSearchablePdfService> _logger;
-
-    public WindowsSearchablePdfService(
-        PdfTextLayerDetector textLayerDetector,
-        WindowsPdfPageImageRenderer pdfRenderer,
-        PdfMergeService pdfMergeService,
-        TesseractRunner tesseractRunner,
-        ILogger<WindowsSearchablePdfService> logger)
-    {
-        _textLayerDetector = textLayerDetector;
-        _pdfRenderer = pdfRenderer;
-        _pdfMergeService = pdfMergeService;
-        _tesseractRunner = tesseractRunner;
-        _logger = logger;
-    }
-
-    public async Task<SearchablePdfResult> CreateAsync(OcrRequest request, CancellationToken cancellationToken = default)
-    {
-        if (!OperatingSystem.IsWindows())
-            throw new NotSupportedException("WindowsSearchablePdfService can only run on Windows.");
-
-        return await SearchablePdfServiceHelpers.CreateAsync(
-            request,
-            async pdfBytes => await _pdfRenderer.RenderToPngImagesAsync(pdfBytes, dpi: 300, cancellationToken),
             _textLayerDetector,
             _pdfMergeService,
             _tesseractRunner,
@@ -133,7 +92,7 @@ internal static class SearchablePdfServiceHelpers
             pagePdfPaths.Add(pagePdfPath);
         }
 
-        var mergedPdfBytes = pdfMergeService.MergeFiles(pagePdfPaths);
+        var mergedPdfBytes = await pdfMergeService.MergeFilesAsync(pagePdfPaths, cancellationToken);
 
         return new SearchablePdfResult
         {

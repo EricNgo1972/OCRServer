@@ -1,6 +1,6 @@
 # OCR Server
 
-Production-grade OCR microservice for ERP systems. Built with .NET 8 and Tesseract OCR.
+Production-grade OCR microservice for ERP systems. Built with .NET 10 and Tesseract OCR. Linux only.
 
 ## Design Philosophy
 
@@ -11,16 +11,21 @@ Production-grade OCR microservice for ERP systems. Built with .NET 8 and Tessera
 
 ## Technology Stack
 
-- .NET 8 Web API
-- **Linux**: Poppler (`pdftoppm`) + Tesseract CLI — no OpenCV, no PDFium
-- **Windows**: PDFium + OpenCvSharp preprocessing + Tesseract
+- .NET 10 Web API (Linux only)
+- Poppler (`pdftoppm`, `pdftotext`, `pdfinfo`, `pdfunite`) for PDFs
+- OpenCvSharp (slim Linux runtime) for image preprocessing
+- Tesseract 5 CLI, LSTM engine
 - CPU-only, offline
 
 ## Features
 
 - **Multilingual OCR**: Language combinations (e.g. `eng+vie`, `eng+fra`)
-- **PDF support**: Renders PDF pages to images (pdftoppm on Linux, PDFium on Windows)
-- **Processing profiles** (Windows only): `scan`, `photo`, `fast`
+- **PDF support**: Uses the embedded text layer when present; otherwise renders pages with `pdftoppm` at 300 DPI
+- **Preprocessing**: Grayscale → page crop (phone photos) → CLAHE → denoise → deskew → adaptive threshold → speckle removal
+- **Phone photos**: finds the sheet of paper, drops the background and flattens perspective; very large photos are scaled to ~300 DPI
+- **Processing profiles**: `scan` (default), `photo`, `fast`
+- **Layout text**: Page text with rows and columns kept, ready for LLM extraction (invoices, forms)
+- **Confidence**: Mean Tesseract word confidence, per page and overall
 - **Internal security**: API key auth, per-key rate and concurrency limits, size/page validation
 - **Operations dashboard**: Public `/dashboard` page with live in-memory request totals
 - **Swagger UI**: Public `/swagger` page with `X-API-Key` header support for testing
@@ -41,23 +46,34 @@ Public utility routes:
 **Content-Type**: `multipart/form-data`
 
 **Form fields**:
-- `file` (required): PDF, PNG, or JPG file
+- `file` (required): PDF or image (JPEG incl. `.jfif`, PNG, TIFF, WebP, BMP). The type is detected from the content, not the file name
 - `language` (optional): Tesseract code(s), e.g. `eng`, `eng+fra`, `eng+vie`. Defaults to `eng+fra` when omitted
-- `profile` (optional): Preprocessing profile — `scan`, `photo`, `fast` (Windows only; default `scan`)
+- `profile` (optional): Preprocessing profile — `scan` (default, scanned documents), `photo` (phone photos, uneven light), `fast` (clean inputs, minimal processing)
 
 **Response**:
 ```json
 {
-  "engine": "tesseract-5.x",
+  "engine": "tesseract-5-lstm",
   "language": "eng+vie",
   "profile": "scan",
   "confidence": 0.92,
   "pages": [
-    { "page": 1, "text": "INVOICE\nSố hóa đơn: 00123\n..." }
+    {
+      "page": 1,
+      "text": "INVOICE\nSố hóa đơn: 00123\n...",
+      "layoutText": "MAPLE SUPPLY INC.                    INVOICE\n...",
+      "confidence": 0.92,
+      "deskewAngle": -1.5
+    }
   ],
   "processingMs": 640
 }
 ```
+
+- `text`: Tesseract's own reading order. On multi-column pages (invoices, forms) it may read column by column.
+- `layoutText`: the page as printed — rows top to bottom, columns aligned with spaces, blank lines between
+  sections. Invoice lines stay on one line with their quantity, price and amount. **Use this for LLM extraction.**
+  Rebuilt from Tesseract word positions; for PDFs with a text layer it is `pdftotext -layout` output.
 
 ### POST /api/Ocr/pdf
 
@@ -109,33 +125,28 @@ Every OCR request is logged: `OCR | client=warehouse-app | pages=4 | size=2.3MB 
 
 ## Deployment
 
-This service has different runtime dependencies on Windows and Linux.
-
-- **Windows**:
-  - `/api/ocr` uses PDFium + OpenCvSharp + the .NET Tesseract wrapper
-  - `/api/ocr/pdf` uses `tesseract.exe` CLI to generate searchable PDFs
-- **Linux**:
-  - `/api/ocr` and `/api/ocr/pdf` use Poppler tools + Tesseract CLI
-
-### Windows Deployment
+Runs on Linux only (tested on Ubuntu 24.04 and the Docker image). On Windows, use WSL or Docker.
 
 Required components:
 
-- .NET 8 runtime or SDK
-- Tesseract language data (`tessdata/`) available either:
-  - bundled with the app output, or
-  - installed system-wide and configured via `Ocr:TesseractDataPath`
-- For `POST /api/ocr/pdf`: `tesseract.exe` must be installed and launchable by the app
+- .NET 10 ASP.NET Core runtime (SDK to build)
+- `poppler-utils`: `pdftoppm`, `pdftotext`, `pdfinfo`, `pdfunite`
+- `tesseract-ocr`: Tesseract CLI used for OCR and searchable PDF generation
+- `libatomic1`: required by the bundled OpenCV native library
+- Language data: bundled in `tessdata/` (eng, fra, vie + `pdf.ttf`), copied to the output folder
 
-Recommended Tesseract install path:
+Install on Ubuntu/Debian:
 
-```text
-C:\Program Files\Tesseract-OCR\tesseract.exe
+```bash
+sudo apt-get update
+sudo apt-get install -y poppler-utils tesseract-ocr libatomic1
 ```
+
+Or from project root: `bash scripts/setup-wsl-deps.sh`
 
 Build and run:
 
-```powershell
+```bash
 dotnet restore
 dotnet build OCRServer.csproj -c Release
 dotnet run --project OCRServer.csproj
@@ -143,80 +154,17 @@ dotnet run --project OCRServer.csproj
 
 Quick verification:
 
-```powershell
-where.exe tesseract
-```
-
-If `where.exe tesseract` returns no path, `/api/ocr/pdf` will fail even if `/api/ocr` works.
-
-### Linux Deployment
-
-Required components:
-
-- .NET 8 runtime or SDK
-- `tesseract-ocr`
-- `poppler-utils`
-- `libtesseract-dev`
-- `libleptonica-dev`
-- optional system language packs if you are not using the bundled `tessdata/`
-
-Install on Ubuntu/Debian:
-
 ```bash
-sudo apt-get update
-sudo apt-get install -y poppler-utils tesseract-ocr libtesseract-dev libleptonica-dev
-```
-
-Or from project root:
-
-```bash
-bash scripts/setup-wsl-deps.sh
-```
-
-What these provide:
-
-- `poppler-utils`: `pdftoppm`, `pdftotext`, `pdfinfo`
-- `tesseract-ocr`: Tesseract CLI used for OCR and searchable PDF generation
-- `libtesseract-dev` / `libleptonica-dev`: native runtime libraries required by the app
-
-Build and run:
-
-```bash
-dotnet restore
-dotnet build OCRServer.csproj -c Release -r linux-x64
-dotnet run --project OCRServer.csproj
-```
-
-Quick verification:
-
-```bash
-which tesseract
-which pdftoppm
-which pdftotext
-which pdfinfo
+which tesseract pdftoppm pdftotext pdfinfo pdfunite
 ```
 
 ### WSL Development
 
-On Linux/WSL the runtime pipeline is **pdftoppm → Tesseract CLI**.
+Run from Windows: `.\scripts\run-wsl.ps1`
 
-Run from Windows:
+Run from inside WSL: `dotnet run` in the project folder.
 
-```powershell
-.\scripts\run-wsl.ps1
-```
-
-Run from inside WSL:
-
-```bash
-cd "/mnt/c/Business Solutions/OCR Server"
-dotnet run
-```
-
-Visual Studio 2022:
-
-1. Build for Linux: `dotnet build OCRServer.csproj -r linux-x64`
-2. Set launch profile to **WSL**, then F5 (or Ctrl+F5 to avoid rebuild)
+Visual Studio: set launch profile to **WSL**, then F5.
 
 ## Configuration
 
@@ -226,12 +174,25 @@ Visual Studio 2022:
 {
   "Ocr": {
     "TesseractDataPath": "/usr/share/tesseract-ocr/5/tessdata",
+    "MaxParallelPages": 1,
+    "PageSegMode": 3,
+    "PageTimeoutSeconds": 120,
+    "MaxImageSide": 4500,
+    "DebugImageDir": "",
     "DefaultLanguage": "eng"
   },
   "OcrLimits": { "MaxUploadBytes": 20971520, "MaxPdfPages": 30 },
   "ApiKeys": { ... }
 }
 ```
+
+- `TesseractDataPath`: used only when the bundled `tessdata/` folder is missing.
+- `MaxParallelPages`: PDF pages OCR'd at the same time (Tesseract also uses several threads per page).
+- `PageSegMode`: Tesseract `--psm` (3 = automatic layout, 6 = single block of text).
+- `PageTimeoutSeconds`: per-page Tesseract time limit; a page over the limit fails the request.
+- `MaxImageSide`: uploaded images larger than this (longest side, px) are scaled down. 4500 keeps small print
+  readable on a letter page photo (~400 DPI); lower is faster, but decimal points in small print start to vanish.
+- `DebugImageDir`: when set, the exact image sent to Tesseract is saved there per page (for troubleshooting).
 
 Use bundled tessdata by placing `.traineddata` files in the project `tessdata/` folder (copied to output).
 
@@ -273,37 +234,13 @@ $headers = @{ "X-API-Key" = "your-key" }
 Invoke-WebRequest -Uri $uri -Method Post -Form $form -Headers $headers -OutFile "searchable.pdf"
 ```
 
-## Docker (Linux target)
+## Docker
 
-```dockerfile
-FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS base
-WORKDIR /app
-EXPOSE 80
-EXPOSE 443
-
-RUN apt-get update && \
-    apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng libtesseract-dev libleptonica-dev && \
-    rm -rf /var/lib/apt/lists/*
-
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
-WORKDIR /src
-COPY ["OCRServer.csproj", "./"]
-RUN dotnet restore "OCRServer.csproj"
-COPY . .
-RUN dotnet build "OCRServer.csproj" -c Release -o /app/build
-
-FROM build AS publish
-RUN dotnet publish "OCRServer.csproj" -c Release -o /app/publish -r linux-x64 --self-contained false
-
-FROM base AS final
-WORKDIR /app
-COPY --from=publish /app/publish .
-ENTRYPOINT ["dotnet", "OCRServer.dll"]
-```
+See `Dockerfile` (ASP.NET Core 10 runtime image, runs as the non-root `app` user, listens on port 5100).
 
 ```bash
 docker build -t ocr-server .
-docker run -p 8080:80 -e ApiKeys__dev__Key=dev-key ocr-server
+docker run -p 5100:5100 -e ApiKeys__dev__Key=dev-key ocr-server
 ```
 
 ## Systemd Service
@@ -338,13 +275,15 @@ sudo systemctl start ocr-server
 
 ```
 /Controllers
-  OcrController.cs              # POST /api/Ocr
+  OcrController.cs              # POST /api/Ocr, POST /api/Ocr/pdf
 /Services
   IOcrService.cs                # Service interface
-  WindowsOcrService.cs          # Windows: PDFium + OpenCV + Tesseract
-  LinuxOcrService.cs           # Linux: pdftoppm + Tesseract CLI
-  PdftoppmPdfRenderer.cs        # Linux PDF → images (pdftoppm)
+  OcrService.cs                 # Pipeline: text layer / pdftoppm → preprocessing → Tesseract
+  SearchablePdfServices.cs      # Searchable PDF: pdftoppm → tesseract pdf → pdfunite
+  PdftoppmPdfRenderer.cs        # PDF → images (pdftoppm)
+  PdfTextExtractor.cs           # Embedded text layer (pdftotext)
   PdfInfoPageCounter.cs         # PDF page count (pdfinfo)
+  PdfMergeService.cs            # Merge page PDFs (pdfunite)
 /Security
   ApiKeyStore.cs                # API keys loaded at startup
 /Middleware
@@ -354,27 +293,25 @@ sudo systemctl start ocr-server
   OcrRequestAuditMiddleware.cs
   GlobalExceptionHandler.cs
 /Ocr
-  TesseractRunner.cs            # Tesseract (CLI on Linux, wrapper on Windows)
-/Processing (Windows only)
-  ImagePreprocessor.cs, DeskewHelper.cs
+  TesseractRunner.cs            # Tesseract CLI: text + TSV (word boxes, confidence), searchable PDF
+  LayoutTextBuilder.cs          # layoutText: rows/columns rebuilt from word boxes
+/Processing
+  ImagePreprocessor.cs          # Grayscale, CLAHE, denoise, threshold, speckle removal
+  DeskewHelper.cs               # Skew detection and correction
+  PageCropper.cs                # Find, crop and flatten the page in phone photos
 /Models
-  OcrRequest, OcrResponse, PageResult
+  OcrRequest, OcrResponse, PageResult, ProcessingProfile (+ ProfileSettings)
 ```
 
 ## Troubleshooting
 
-### "pdftoppm: command not found" or "tesseract: command not found" (Linux)
+### "pdftoppm: command not found" or "tesseract: command not found"
 
-Install Poppler and Tesseract: `sudo apt-get install -y poppler-utils tesseract-ocr libtesseract-dev libleptonica-dev`. On Ubuntu 24.04+, run `bash scripts/setup-wsl-deps.sh` to add the `libtesseract.so.4` symlink.
+Install Poppler and Tesseract: `sudo apt-get install -y poppler-utils tesseract-ocr`.
 
-### "libtesseract.so.4: cannot open shared object file" (Linux)
+### "Unable to load shared library 'OpenCvSharpExtern'"
 
-Install `libtesseract-dev` and `libleptonica-dev`. On Ubuntu 24.04+ (Tesseract 5.x), the setup script creates `libtesseract.so.4` → `libtesseract.so.5`.
-
-### Wrong build for environment
-
-- **WSL/Linux**: Use the **linux-x64** build. Do not run `win-x64` output in WSL. Build with `dotnet build OCRServer.csproj -r linux-x64`.
-- **Windows**: Use the default **win-x64** build (`dotnet build` / `dotnet run`).
+Install `libatomic1`. Check for other missing libraries with `ldd bin/Release/net10.0/linux-x64/libOpenCvSharpExtern.so | grep "not found"`.
 
 ### Tesseract / tessdata
 
