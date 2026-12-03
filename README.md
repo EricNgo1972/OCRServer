@@ -22,7 +22,7 @@ Production-grade OCR microservice for ERP systems. Built with .NET 10 and Tesser
 - **Multilingual OCR**: Language combinations (e.g. `eng+vie`, `eng+fra`)
 - **PDF support**: Uses the embedded text layer when present; otherwise renders pages with `pdftoppm` at 300 DPI
 - **Preprocessing**: Grayscale → page crop (phone photos) → CLAHE → denoise → deskew → adaptive threshold → speckle removal
-- **Phone photos**: finds the sheet of paper, drops the background and flattens perspective; very large photos are scaled to ~300 DPI
+- **Phone photos**: converted to a document image first — page found by edge detection (brightness as fallback), background dropped, perspective flattened, resampled to 300 DPI
 - **Processing profiles**: `scan` (default), `photo`, `fast`
 - **Layout text**: Page text with rows and columns kept, ready for LLM extraction (invoices, forms)
 - **Confidence**: Mean Tesseract word confidence, per page and overall
@@ -178,6 +178,8 @@ Visual Studio: set launch profile to **WSL**, then F5.
     "PageSegMode": 3,
     "PageTimeoutSeconds": 120,
     "MaxImageSide": 4500,
+    "TargetDpi": 300,
+    "PageWidthInches": 8.5,
     "DebugImageDir": "",
     "DefaultLanguage": "eng"
   },
@@ -192,6 +194,8 @@ Visual Studio: set launch profile to **WSL**, then F5.
 - `PageTimeoutSeconds`: per-page Tesseract time limit; a page over the limit fails the request.
 - `MaxImageSide`: uploaded images larger than this (longest side, px) are scaled down. 4500 keeps small print
   readable on a letter page photo (~400 DPI); lower is faster, but decimal points in small print start to vanish.
+- `TargetDpi`: a page found in a photo is resampled to this resolution (200 was too low for small print in tests).
+- `PageWidthInches`: paper width used to work out a photo's DPI (8.5 for Letter; A4 is 8.27).
 - `DebugImageDir`: when set, the exact image sent to Tesseract is saved there per page (for troubleshooting).
 
 Use bundled tessdata by placing `.traineddata` files in the project `tessdata/` folder (copied to output).
