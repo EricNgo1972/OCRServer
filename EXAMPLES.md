@@ -252,3 +252,38 @@ Multiple languages can be combined with `+`:
 - **fast**: Minimal preprocessing (fastest, lower quality)
   - Basic CLAHE
   - Simple threshold
+
+## Long PDFs (background jobs)
+
+Documents over 30 pages / 20 MB go to `POST /api/Ocr/jobs`. The call returns at once; poll the status, then
+download the result.
+
+### Python (requests)
+
+```python
+import time, requests
+
+base = "http://localhost:5000"
+headers = {"X-API-Key": "your-key"}
+
+with open("contract-400-pages.pdf", "rb") as f:
+    job = requests.post(f"{base}/api/Ocr/jobs", headers=headers,
+                        files={"file": f}, data={"language": "eng+fra", "output": "json"}).json()
+
+while job["status"] in ("queued", "running"):
+    time.sleep(15)
+    job = requests.get(base + job["statusUrl"], headers=headers).json()
+    print(f"{job['status']}: {job['pagesDone']}/{job['pageCount']} pages")
+
+if job["status"] != "succeeded":
+    raise RuntimeError(job["error"])
+
+result = requests.get(base + job["resultUrl"], headers=headers).json()
+print("unreadable pages:", job["failedPages"])
+full_text = "\n\f".join(p["layoutText"] for p in result["pages"])
+
+requests.delete(base + job["statusUrl"], headers=headers)  # or let it expire (24 h)
+```
+
+With `"output": "pdf"`, the result is the searchable PDF: save `response.content` to a file.
+A 404 on the status URL means the job is gone (deleted, expired, or the server restarted): submit it again.

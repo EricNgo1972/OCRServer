@@ -1,11 +1,9 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using UglyToad.PdfPig;
 
 namespace OCRServer.Services;
 
 /// <summary>
-/// Uses Poppler's `pdfinfo` to count pages in a PDF file. Linux/WSL oriented.
+/// Counts the pages of a PDF with Poppler's <c>pdfinfo</c>, falling back to PdfPig.
 /// </summary>
 public sealed class PdfInfoPageCounter
 {
@@ -18,7 +16,7 @@ public sealed class PdfInfoPageCounter
 
     public async Task<int> GetPageCountAsync(IFormFile pdfFile, CancellationToken cancellationToken)
     {
-        if (pdfFile == null) throw new ArgumentNullException(nameof(pdfFile));
+        ArgumentNullException.ThrowIfNull(pdfFile);
 
         var tempRoot = Path.Combine(Path.GetTempPath(), "ocrserver-pdfinfo", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
@@ -32,79 +30,41 @@ public sealed class PdfInfoPageCounter
                 await input.CopyToAsync(output, cancellationToken);
             }
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = "pdfinfo",
-                Arguments = $"\"{pdfPath}\"",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-
-            using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            try
-            {
-                if (!proc.Start())
-                    throw new InvalidOperationException("Failed to start pdfinfo process.");
-            }
-            catch (Win32Exception ex)
-            {
-                _logger.LogWarning(ex, "pdfinfo was not found. Falling back to managed PDF page counting.");
-                return await GetPageCountWithPdfPigAsync(pdfFile, cancellationToken);
-            }
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-
-            try
-            {
-                await proc.WaitForExitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                TryKill(proc);
-                throw;
-            }
-
-            var stdout = await stdoutTask;
-            var stderr = await stderrTask;
-
-            if (proc.ExitCode != 0)
-            {
-                _logger.LogWarning("pdfinfo failed with exit code {Code}. Falling back to managed PDF page counting. stderr={Stderr}", proc.ExitCode, Trim(stderr));
-                return await GetPageCountWithPdfPigAsync(pdfFile, cancellationToken);
-            }
-
-            var pages = ParsePages(stdout);
-            if (pages <= 0)
-            {
-                _logger.LogWarning("pdfinfo output did not contain a valid Pages count. stdout={Stdout}", Trim(stdout));
-                return await GetPageCountWithPdfPigAsync(pdfFile, cancellationToken);
-            }
-
-            return pages;
+            return await GetPageCountAsync(pdfPath, cancellationToken);
         }
         finally
         {
-            TryDeleteDirectory(tempRoot);
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
 
-    private static async Task<int> GetPageCountWithPdfPigAsync(IFormFile pdfFile, CancellationToken cancellationToken)
+    public async Task<int> GetPageCountAsync(string pdfPath, CancellationToken cancellationToken)
     {
-        await using var stream = pdfFile.OpenReadStream();
-        using var memory = new MemoryStream();
-        await stream.CopyToAsync(memory, cancellationToken);
-        memory.Position = 0;
+        try
+        {
+            var result = await ExternalProcess.RunAsync("pdfinfo", [pdfPath], ExternalProcess.PopplerHint, cancellationToken);
+            if (result.ExitCode == 0)
+            {
+                var pages = ParsePages(result.StdOut);
+                if (pages > 0)
+                    return pages;
+                _logger.LogWarning("pdfinfo output has no Pages count; falling back to PdfPig. stdout={Stdout}", ExternalProcess.Trim(result.StdOut));
+            }
+            else
+            {
+                _logger.LogWarning("pdfinfo failed with exit code {Code}; falling back to PdfPig. stderr={Stderr}", result.ExitCode, ExternalProcess.Trim(result.StdErr));
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "pdfinfo unavailable; falling back to PdfPig.");
+        }
 
-        using var document = PdfDocument.Open(memory);
-        var pages = document.NumberOfPages;
-
-        if (pages <= 0)
+        using var document = PdfDocument.Open(pdfPath);
+        var count = document.NumberOfPages;
+        if (count <= 0)
             throw new InvalidOperationException("Could not determine PDF page count.");
-
-        return pages;
+        return count;
     }
 
     private static int ParsePages(string stdout)
@@ -112,41 +72,10 @@ public sealed class PdfInfoPageCounter
         foreach (var line in stdout.Split('\n'))
         {
             var trimmed = line.Trim();
-            if (trimmed.StartsWith("Pages:", StringComparison.OrdinalIgnoreCase))
-            {
-                var parts = trimmed.Split(':', 2);
-                if (parts.Length == 2 && int.TryParse(parts[1].Trim(), out var pages))
-                    return pages;
-            }
+            if (trimmed.StartsWith("Pages:", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(trimmed["Pages:".Length..].Trim(), out var pages))
+                return pages;
         }
         return 0;
     }
-
-    private static void TryKill(Process proc)
-    {
-        try
-        {
-            if (!proc.HasExited)
-                proc.Kill(entireProcessTree: true);
-        }
-        catch { }
-    }
-
-    private static void TryDeleteDirectory(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir))
-                Directory.Delete(dir, recursive: true);
-        }
-        catch { }
-    }
-
-    private static string Trim(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s)) return "";
-        s = s.Trim();
-        return s.Length > 2000 ? s[..2000] + "…" : s;
-    }
 }
-

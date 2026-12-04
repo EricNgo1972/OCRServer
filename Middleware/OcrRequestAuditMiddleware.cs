@@ -52,6 +52,7 @@ public sealed class OcrRequestAuditMiddleware
             var result = status switch
             {
                 StatusCodes.Status200OK => "ok",
+                StatusCodes.Status202Accepted => "queued",
                 StatusCodes.Status401Unauthorized => "unauthorized",
                 StatusCodes.Status403Forbidden => "forbidden",
                 StatusCodes.Status413PayloadTooLarge => "too_large",
@@ -60,7 +61,7 @@ public sealed class OcrRequestAuditMiddleware
             };
 
             var reason = context.Items.TryGetValue(HttpContextItemKeys.OcrRejectedReason, out var r) ? r as string : null;
-            var isSuccess = status == StatusCodes.Status200OK;
+            var isSuccess = status is >= 200 and < 300;
             var hasDocument = sizeBytes.HasValue && sizeBytes.Value > 0;
 
             _metrics.RecordRequestOutcome(isSuccess, hasDocument, pages);

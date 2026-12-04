@@ -57,7 +57,7 @@ public class TesseractRunner
     /// OCR an image file. Produces Tesseract's plain text plus per-word confidence and boxes (TSV) in one pass.
     /// </summary>
     public async Task<OcrImageResult> RecognizeAsync(
-        string imagePath, string language, int pageSegMode, int dpi, CancellationToken cancellationToken)
+        string imagePath, string language, int pageSegMode, int dpi, CancellationToken cancellationToken, int threads = 0)
     {
         if (!File.Exists(imagePath))
             throw new FileNotFoundException("Image file not found", imagePath);
@@ -74,7 +74,7 @@ public class TesseractRunner
                     "--oem", "1", "--psm", pageSegMode.ToString(CultureInfo.InvariantCulture),
                     "-c", "tessedit_create_txt=1", "-c", "tessedit_create_tsv=1",
                 ],
-                workDir, cancellationToken);
+                workDir, threads, cancellationToken);
 
             var text = await File.ReadAllTextAsync(Path.Combine(workDir, outputBase + ".txt"), cancellationToken);
             var tsv = await File.ReadAllLinesAsync(Path.Combine(workDir, outputBase + ".tsv"), cancellationToken);
@@ -94,7 +94,7 @@ public class TesseractRunner
     /// Produces a single-page searchable PDF (image + invisible text layer).
     /// </summary>
     public async Task GenerateSearchablePdfAsync(
-        string imagePath, string language, string outputPdfPath, CancellationToken cancellationToken)
+        string imagePath, string language, string outputPdfPath, CancellationToken cancellationToken, int threads = 0)
     {
         if (!File.Exists(imagePath))
             throw new FileNotFoundException("Image file not found", imagePath);
@@ -107,7 +107,7 @@ public class TesseractRunner
         await RunTesseractAsync(
             imagePath, Path.GetFileNameWithoutExtension(outputPdfPath), language, dpi: 300,
             extraArgs: ["--oem", "1", "-c", "tessedit_create_pdf=1"],
-            outputDirectory, cancellationToken);
+            outputDirectory, threads, cancellationToken);
 
         if (!File.Exists(outputPdfPath))
             throw new InvalidOperationException($"Tesseract completed but did not produce expected PDF output: {outputPdfPath}");
@@ -145,7 +145,7 @@ public class TesseractRunner
 
     private async Task RunTesseractAsync(
         string imagePath, string outputBase, string language, int dpi,
-        string[] extraArgs, string workingDirectory, CancellationToken cancellationToken)
+        string[] extraArgs, string workingDirectory, int threads, CancellationToken cancellationToken)
     {
         var psi = new ProcessStartInfo
         {
@@ -156,6 +156,11 @@ public class TesseractRunner
             CreateNoWindow = true,
             WorkingDirectory = workingDirectory,
         };
+
+        // Tesseract uses up to 4 OpenMP threads per page. When pages run in parallel, one thread each is
+        // faster overall: the threads otherwise fight over the same cores.
+        if (threads > 0)
+            psi.Environment["OMP_THREAD_LIMIT"] = threads.ToString(CultureInfo.InvariantCulture);
 
         psi.ArgumentList.Add(imagePath);
         psi.ArgumentList.Add(outputBase);

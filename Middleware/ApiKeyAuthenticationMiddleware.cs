@@ -24,7 +24,7 @@ public sealed class ApiKeyAuthenticationMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!OcrEndpointMatcher.IsOcrRequest(context))
+        if (!OcrEndpointMatcher.RequiresApiKey(context))
         {
             await _next(context);
             return;
@@ -56,18 +56,30 @@ public sealed class ApiKeyAuthenticationMiddleware
 
 internal static class OcrEndpointMatcher
 {
+    /// <summary>Requests that start OCR work: auth, rate/concurrency limits, validation and audit apply.</summary>
     internal static bool IsOcrRequest(HttpContext context)
     {
         if (!HttpMethods.IsPost(context.Request.Method))
             return false;
 
-        return IsJsonOcrRequest(context) || IsSearchablePdfRequest(context);
+        return IsJsonOcrRequest(context) || IsSearchablePdfRequest(context) || IsJobSubmitRequest(context);
     }
 
+    /// <summary>Every request that needs an API key: OCR work, plus job status/result/delete.</summary>
+    internal static bool RequiresApiKey(HttpContext context)
+        => IsOcrRequest(context) || PathOf(context).StartsWith(JobsPath + "/", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsJsonOcrRequest(HttpContext context)
-        => context.Request.Path.Equals("/api/Ocr", StringComparison.OrdinalIgnoreCase);
+        => PathOf(context).Equals("/api/Ocr", StringComparison.OrdinalIgnoreCase);
 
     internal static bool IsSearchablePdfRequest(HttpContext context)
-        => context.Request.Path.Equals("/api/Ocr/pdf", StringComparison.OrdinalIgnoreCase);
-}
+        => PathOf(context).Equals("/api/Ocr/pdf", StringComparison.OrdinalIgnoreCase);
 
+    internal static bool IsJobSubmitRequest(HttpContext context)
+        => HttpMethods.IsPost(context.Request.Method) && PathOf(context).Equals(JobsPath, StringComparison.OrdinalIgnoreCase);
+
+    private const string JobsPath = "/api/Ocr/jobs";
+
+    // Routing ignores a trailing slash; so must the checks, or "/api/Ocr/" would skip them.
+    private static string PathOf(HttpContext context) => (context.Request.Path.Value ?? "").TrimEnd('/');
+}

@@ -47,20 +47,13 @@ public class OcrController : ControllerBase
             return BadRequest(new { error = "File is required and must not be empty" });
         }
 
-        // Validate file size (max 50MB)
-        const long maxFileSize = 50 * 1024 * 1024;
-        if (file.Length > maxFileSize)
-        {
-            return BadRequest(new { error = $"File size exceeds maximum of {maxFileSize / 1024 / 1024}MB" });
-        }
-
         try
         {
             request.Language = string.IsNullOrWhiteSpace(request.Language)
                 ? OcrRequest.DefaultLanguage
                 : request.Language;
 
-            var response = await _ocrService.ProcessAsync(request);
+            var response = await _ocrService.ProcessAsync(request, HttpContext.RequestAborted);
 
             _logger.LogInformation(
                 "OCR completed: {FileName}, {PageCount} pages, {Confidence:F2} confidence, {Ms}ms",

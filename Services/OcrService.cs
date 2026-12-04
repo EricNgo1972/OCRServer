@@ -7,8 +7,8 @@ namespace OCRServer.Services;
 
 /// <summary>
 /// OCR pipeline:
-/// PDF   -> pdftotext (text layer) -> if meaningful text: return it
-///       -> else pdftoppm (300 DPI) -> page images
+/// PDF   -> pdftotext per page -> pages with meaningful text use it
+///       -> other pages: pdftoppm (300 DPI, a batch at a time) -> page images
 /// Image -> decode
 /// Each page -> grayscale -> CLAHE -> bilateral -> deskew -> adaptive threshold (per profile)
 ///           -> Tesseract LSTM -> text + confidence
@@ -19,6 +19,7 @@ public sealed class OcrService : IOcrService
 
     private readonly PdfTextExtractor _pdfTextExtractor;
     private readonly PdftoppmPdfRenderer _pdfRenderer;
+    private readonly PdfInfoPageCounter _pageCounter;
     private readonly ImagePreprocessor _preprocessor;
     private readonly TesseractRunner _tesseractRunner;
     private readonly ILogger<OcrService> _logger;
@@ -30,6 +31,7 @@ public sealed class OcrService : IOcrService
     public OcrService(
         PdfTextExtractor pdfTextExtractor,
         PdftoppmPdfRenderer pdfRenderer,
+        PdfInfoPageCounter pageCounter,
         ImagePreprocessor preprocessor,
         TesseractRunner tesseractRunner,
         IConfiguration configuration,
@@ -37,6 +39,7 @@ public sealed class OcrService : IOcrService
     {
         _pdfTextExtractor = pdfTextExtractor;
         _pdfRenderer = pdfRenderer;
+        _pageCounter = pageCounter;
         _preprocessor = preprocessor;
         _tesseractRunner = tesseractRunner;
         _logger = logger;
@@ -50,85 +53,124 @@ public sealed class OcrService : IOcrService
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-        request.Language = string.IsNullOrWhiteSpace(request.Language)
-            ? OcrRequest.DefaultLanguage
-            : request.Language;
-        OcrServiceHelpers.ValidateLanguage(request.Language);
-        request.Language = OcrServiceHelpers.NormalizeLanguage(request.Language);
-
+        request.Language = OcrServiceHelpers.PrepareLanguage(request.Language);
         var profile = OcrServiceHelpers.ParseProfile(request.Profile);
-        var profileName = profile.ToString().ToLowerInvariant();
 
-        byte[] fileBytes;
-        using (var stream = new MemoryStream())
+        var workDir = OcrServiceHelpers.CreateWorkDirectory("ocrserver-request");
+        try
         {
-            await request.File.CopyToAsync(stream, cancellationToken);
-            fileBytes = stream.ToArray();
-        }
+            // The upload goes to disk, not memory: a long scanned PDF can be hundreds of MB.
+            var inputPath = Path.Combine(workDir, "input");
+            await using (var output = File.Create(inputPath))
+                await request.File.CopyToAsync(output, cancellationToken);
 
-        PageOcr[] results;
+            // File type comes from the content: names and Content-Type from phones are unreliable (.jfif, octet-stream).
+            var head = new byte[1024];
+            int headLength;
+            await using (var input = File.OpenRead(inputPath))
+                headLength = await input.ReadAtLeastAsync(head, head.Length, throwOnEndOfStream: false, cancellationToken);
 
-        // File type comes from the content: names and Content-Type from phones are unreliable (.jfif, octet-stream).
-        if (FileTypeSniffer.IsPdf(fileBytes))
-        {
-            // Digital PDFs: use the embedded text and skip OCR entirely.
-            var extractedText = await _pdfTextExtractor.TryExtractPdfTextAsync(fileBytes, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(extractedText))
+            if (FileTypeSniffer.IsPdf(head.AsSpan(0, headLength)))
             {
-                // pdftotext -layout output is already laid out; keep each page's indentation for LayoutText.
-                var textPages = extractedText.Split('\f').Select(p => p.Trim('\r', '\n').TrimEnd()).Where(p => p.Trim().Length > 0).ToArray();
-                if (textPages.Length == 0)
-                    textPages = [extractedText.Trim('\r', '\n').TrimEnd()];
-
-                _logger.LogInformation("PDF text layer used (no OCR): {FileName}, {PageCount} page(s)", request.File.FileName, textPages.Length);
-
-                return new OcrResponse
-                {
-                    Engine = "pdf-text-layer",
-                    Language = request.Language,
-                    Profile = profileName,
-                    Confidence = 1.0,
-                    Pages = textPages.Select((t, i) => new PageResult { Page = i + 1, Text = t.Trim(), LayoutText = t, Confidence = 1.0 }).ToList(),
-                    ProcessingMs = stopwatch.ElapsedMilliseconds
-                };
+                var response = await ProcessPdfFileAsync(
+                    inputPath, request.Language, profile, new PdfRunOptions(_maxParallelPages), cancellationToken);
+                response.ProcessingMs = stopwatch.ElapsedMilliseconds;
+                return response;
             }
 
-            await using var rendered = await _pdfRenderer.RenderToGrayImagesAsync(fileBytes, RenderDpi, cancellationToken);
-            var paths = rendered.PageImagePaths.ToArray();
-            results = new PageOcr[paths.Length];
-
-            await Parallel.ForEachAsync(
-                Enumerable.Range(0, paths.Length),
-                new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = _maxParallelPages },
-                async (i, ct) =>
-                {
-                    using var page = Cv2.ImRead(paths[i], ImreadModes.Grayscale);
-                    if (page.Empty())
-                        throw new InvalidOperationException($"Could not read rendered page image {paths[i]}");
-                    results[i] = await OcrPageAsync(page, profile, request.Language, rendered.TempDirectory, i + 1, ct);
-                });
-        }
-        else
-        {
             // Anything OpenCV can decode: JPEG (.jpg/.jpeg/.jfif), PNG, TIFF, WebP, BMP, PGM/PPM.
             // ImDecode applies the EXIF orientation, so phone photos come out upright.
-            using var decoded = Cv2.ImDecode(fileBytes, ImreadModes.Color);
+            using var decoded = Cv2.ImDecode(await File.ReadAllBytesAsync(inputPath, cancellationToken), ImreadModes.Color);
             if (decoded.Empty())
                 throw new ArgumentException("Could not decode the file. Supported: PDF, JPEG, PNG, TIFF, WebP, BMP.", nameof(request));
 
             using var image = LimitSize(decoded);
-            var workDir = Path.Combine(Path.GetTempPath(), "ocrserver-image", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(workDir);
+            var result = await OcrPageAsync(image, profile, request.Language, workDir, 1, threads: 0, cancellationToken);
+            return BuildResponse([result], request.Language, profile, stopwatch.ElapsedMilliseconds);
+        }
+        finally
+        {
+            OcrServiceHelpers.TryDeleteDirectory(workDir);
+        }
+    }
+
+    public async Task<OcrResponse> ProcessPdfFileAsync(
+        string pdfPath, string language, ProcessingProfile profile, PdfRunOptions options, CancellationToken cancellationToken = default)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        int parallel = Math.Clamp(options.ParallelPages, 1, Environment.ProcessorCount);
+
+        int pageCount = options.PageCount ?? await _pageCounter.GetPageCountAsync(pdfPath, cancellationToken);
+        var pageTexts = await _pdfTextExtractor.ExtractPagesAsync(pdfPath, cancellationToken);
+        if (pageCount <= 0)
+            pageCount = pageTexts.Length;
+        if (pageCount <= 0)
+            throw new ArgumentException("The PDF has no pages.");
+
+        var results = new PageOcr?[pageCount];
+        int done = 0;
+
+        // Digital pages: use the embedded text and skip OCR. pdftotext -layout output is already laid out.
+        for (int i = 0; i < pageCount; i++)
+        {
+            var text = i < pageTexts.Length ? pageTexts[i] : null;
+            if (PdfTextExtractor.IsMeaningful(text))
+            {
+                results[i] = new PageOcr(
+                    new PageResult { Page = i + 1, Text = text!.Trim(), LayoutText = text!, Confidence = 1.0, Source = PageSources.TextLayer },
+                    text!.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length);
+                done++;
+            }
+        }
+        options.Progress?.Report(done);
+
+        var ocrPages = Enumerable.Range(1, pageCount).Where(p => results[p - 1] == null).ToList();
+        _logger.LogInformation(
+            "PDF {PageCount} page(s): {TextPages} with a text layer, {OcrPages} to OCR, {Parallel} at a time",
+            pageCount, pageCount - ocrPages.Count, ocrPages.Count, parallel);
+
+        if (ocrPages.Count > 0)
+        {
+            var workDir = OcrServiceHelpers.CreateWorkDirectory("ocrserver-pdf");
             try
             {
-                results = [await OcrPageAsync(image, profile, request.Language, workDir, 1, cancellationToken)];
+                // Pages in parallel: one Tesseract thread each is faster than several pages fighting for cores.
+                int threads = parallel > 1 ? 1 : 0;
+                await _pdfRenderer.ProcessPagesAsync(
+                    pdfPath, ocrPages, RenderDpi, parallel, workDir,
+                    processPage: async (page, imagePath, ct) =>
+                    {
+                        using var image = Cv2.ImRead(imagePath, ImreadModes.Grayscale);
+                        if (image.Empty())
+                            throw new InvalidOperationException($"Could not read rendered page image {imagePath}");
+                        results[page - 1] = await OcrPageAsync(image, profile, language, workDir, page, threads, ct);
+                        options.Progress?.Report(Interlocked.Increment(ref done));
+                    },
+                    pageFailed: (page, ex) =>
+                    {
+                        _logger.LogWarning(ex, "OCR failed for page {Page}", page);
+                        results[page - 1] = new PageOcr(new PageResult { Page = page, Error = ex.Message }, 0);
+                        options.Progress?.Report(Interlocked.Increment(ref done));
+                    },
+                    cancellationToken);
             }
             finally
             {
-                try { Directory.Delete(workDir, recursive: true); } catch { }
+                OcrServiceHelpers.TryDeleteDirectory(workDir);
             }
         }
 
+        var pages = results.Select((r, i) => r ?? new PageOcr(new PageResult { Page = i + 1, Error = "Page was not processed." }, 0)).ToArray();
+
+        // Every page failed: report it as a failure, not as an empty document.
+        if (pages.All(p => p.Page.Error != null))
+            throw new InvalidOperationException($"OCR failed on every page. First error: {pages[0].Page.Error}");
+
+        return BuildResponse(pages, language, profile, stopwatch.ElapsedMilliseconds);
+    }
+
+    private static OcrResponse BuildResponse(IReadOnlyList<PageOcr> results, string language, ProcessingProfile profile, long elapsedMs)
+    {
         // Overall confidence weighted by word count, so blank pages don't drag it down.
         var totalWords = results.Sum(r => r.WordCount);
         var confidence = totalWords > 0
@@ -137,12 +179,12 @@ public sealed class OcrService : IOcrService
 
         return new OcrResponse
         {
-            Engine = "tesseract-5-lstm",
-            Language = request.Language,
-            Profile = profileName,
+            Engine = results.Any(r => r.Page.Source == PageSources.Ocr) ? "tesseract-5-lstm" : "pdf-text-layer",
+            Language = language,
+            Profile = profile.ToString().ToLowerInvariant(),
             Confidence = Math.Round(confidence, 4),
             Pages = results.Select(r => r.Page).ToList(),
-            ProcessingMs = stopwatch.ElapsedMilliseconds
+            ProcessingMs = elapsedMs
         };
     }
 
@@ -164,7 +206,7 @@ public sealed class OcrService : IOcrService
     }
 
     private async Task<PageOcr> OcrPageAsync(
-        Mat image, ProcessingProfile profile, string language, string workDir, int pageNumber, CancellationToken ct)
+        Mat image, ProcessingProfile profile, string language, string workDir, int pageNumber, int threads, CancellationToken ct)
     {
         string preparedPath = Path.Combine(workDir, $"prepared-{pageNumber}.png");
         double angle;
@@ -182,7 +224,15 @@ public sealed class OcrService : IOcrService
             File.Copy(preparedPath, Path.Combine(_debugImageDir, $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-p{pageNumber}-{profile.ToString().ToLowerInvariant()}.png"), overwrite: true);
         }
 
-        var ocr = await _tesseractRunner.RecognizeAsync(preparedPath, language, _pageSegMode, RenderDpi, ct);
+        OcrImageResult ocr;
+        try
+        {
+            ocr = await _tesseractRunner.RecognizeAsync(preparedPath, language, _pageSegMode, RenderDpi, ct, threads);
+        }
+        finally
+        {
+            try { File.Delete(preparedPath); } catch { }
+        }
 
         return new PageOcr(
             new PageResult
@@ -201,6 +251,34 @@ public sealed class OcrService : IOcrService
 
 internal static class OcrServiceHelpers
 {
+    /// <summary>Default, validate and normalize a language field. Throws <see cref="ArgumentException"/> when invalid.</summary>
+    internal static string PrepareLanguage(string? language)
+    {
+        language = string.IsNullOrWhiteSpace(language) ? OcrRequest.DefaultLanguage : language;
+        ValidateLanguage(language);
+        return NormalizeLanguage(language);
+    }
+
+    internal static string CreateWorkDirectory(string kind)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), kind, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    internal static void TryDeleteDirectory(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+        catch
+        {
+            // best effort
+        }
+    }
+
     internal static string NormalizeLanguage(string language)
     {
         language = System.Text.RegularExpressions.Regex.Replace(language, @"[\s,;|/\\]+", "+");

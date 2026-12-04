@@ -1,9 +1,11 @@
-    using Microsoft.OpenApi.Models;
+using Microsoft.OpenApi.Models;
 using OCRServer.Middleware;
 using OCRServer.Ocr;
 using OCRServer.Processing;
 using OCRServer.Security;
 using OCRServer.Services;
+using OCRServer.Services.Jobs;
+using Microsoft.AspNetCore.Http.Features;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -45,7 +47,6 @@ builder.Services.AddSwaggerGen(options =>
 builder.Services.AddSingleton<ApiKeyStore>();
 builder.Services.AddSingleton<PdfInfoPageCounter>();
 builder.Services.AddSingleton<OcrDashboardMetrics>();
-builder.Services.AddSingleton<PdfTextLayerDetector>();
 builder.Services.AddSingleton<PdfMergeService>();
 
 builder.Services.AddRateLimiter(options =>
@@ -83,6 +84,16 @@ builder.Services.AddSingleton<ImagePreprocessor>();
 builder.Services.AddSingleton<IOcrService, OcrService>();
 builder.Services.AddSingleton<ISearchablePdfService, LinuxSearchablePdfService>();
 builder.Services.AddSingleton<TesseractRunner>();
+
+// Long PDFs: POST /api/Ocr/jobs queues them; OcrJobWorker runs them in the background.
+builder.Services.AddSingleton<OcrJobQueue>();
+builder.Services.AddHostedService<OcrJobWorker>();
+
+// Kestrel (~28 MB) and multipart (128 MB) defaults would cut off a long scan before the
+// validation middleware sees it; allow the largest configured upload. Per-endpoint limits stay in that middleware.
+var maxRequestBody = OcrLimits.MaxRequestBodyBytes(builder.Configuration);
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = maxRequestBody);
+builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = maxRequestBody);
 
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
