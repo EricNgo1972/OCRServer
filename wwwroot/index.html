@@ -190,13 +190,28 @@
            above; the file must be a PDF. A PDF that is already searchable is returned unchanged.</p>
         <pre id="curlPdf"></pre>
 
+        <h3><span class="method">POST</span><code>/api/ocr/jobs</code></h3>
+        <p>For long PDFs (over 30 pages or 20 MB, up to 2000 pages / 500 MB by default). The request returns at once
+           with a job; OCR runs in the background. Same fields as above, plus <code>output</code>:
+           <code>json</code> (default, the same result as <code>/api/ocr</code>) or <code>pdf</code> (a searchable PDF).</p>
+        <table>
+            <tr><th>Request</th><th>Result</th></tr>
+            <tr><td><code>POST /api/ocr/jobs</code></td><td>202 with <code>jobId</code>, <code>status</code>, <code>pageCount</code>.</td></tr>
+            <tr><td><code>GET /api/ocr/jobs/{id}</code></td><td>Status (<code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>canceled</code>) and <code>pagesDone</code>.</td></tr>
+            <tr><td><code>GET /api/ocr/jobs/{id}/result</code></td><td>The JSON or PDF once succeeded; 409 before.</td></tr>
+            <tr><td><code>DELETE /api/ocr/jobs/{id}</code></td><td>Cancels and deletes the job.</td></tr>
+        </table>
+        <p class="muted">Results are kept 24 hours. Jobs are lost if the server restarts: submit again on 404.
+           Pages that could not be read are listed in <code>failedPages</code>.</p>
+        <pre id="curlJob"></pre>
+
         <h3>Errors</h3>
         <p class="muted">Errors return JSON: <code>{ "error": "message" }</code>.</p>
         <table>
             <tr><th>Status</th><th>Meaning</th></tr>
             <tr><td>400</td><td>Missing or empty file, unreadable file, bad language or a non-PDF sent to <code>/api/ocr/pdf</code>.</td></tr>
             <tr><td>401 / 403</td><td>API key missing / not recognised.</td></tr>
-            <tr><td>413</td><td>File or PDF too large (by default 20 MB and 30 pages).</td></tr>
+            <tr><td>413</td><td>File or PDF too large (by default 20 MB and 30 pages; jobs: 500 MB and 2000 pages).</td></tr>
             <tr><td>429</td><td>Too many requests for this key: per-minute limit or requests running at once.</td></tr>
             <tr><td>500</td><td>OCR failed (for example a page took longer than the time limit).</td></tr>
         </table>
@@ -227,6 +242,14 @@
   -H "X-API-Key: YOUR_KEY" \\
   -F "file=@scan.pdf" \\
   -o scan-searchable.pdf`;
+
+    $("curlJob").textContent =
+`curl -X POST ${origin}/api/ocr/jobs \\
+  -H "X-API-Key: YOUR_KEY" \\
+  -F "file=@long-scan.pdf" \\
+  -F "output=json"
+curl -H "X-API-Key: YOUR_KEY" ${origin}/api/ocr/jobs/JOB_ID
+curl -H "X-API-Key: YOUR_KEY" ${origin}/api/ocr/jobs/JOB_ID/result -o result.json`;
 
     // The key is kept for this browser tab only.
     $("apiKey").value = sessionStorage.getItem("ocrApiKey") || "";

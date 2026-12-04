@@ -59,7 +59,23 @@ Text Extraction + Confidence Score
 Layout Text (rows/columns rebuilt from word positions)
 ```
 
-PDFs with a meaningful embedded text layer skip OCR entirely (`pdftotext`, confidence 1.0).
+PDF pages with a meaningful embedded text layer skip OCR (`pdftotext`, confidence 1.0, `source: text-layer`).
+The decision is per page, so a scan with a digital cover sheet still has its scanned pages OCR'd.
+
+### Long documents
+
+PDF pages are rendered **one page per worker** (`pdftoppm -f N -l N`), processed, and deleted. pdftoppm is
+single-threaded and takes ~1 s a page at 300 DPI, so rendering a whole document up front (as before) was both the
+bottleneck and ~8 MB of disk per page. Now disk use is bounded by the pages in progress, whatever the length.
+
+A page that fails (timeout, render error) is recorded on that page and the rest continue; only a document where
+every page fails is an error. Searchable PDFs keep such a page as scanned, and copy text-layer pages unchanged
+(`pdfseparate`). `pdfunite` merges in batches of 200 to stay under open-file limits.
+
+Long PDFs go through background jobs (`OcrJobsController` → `OcrJobQueue` → `OcrJobWorker`): the upload is saved to
+`Jobs:Directory`, the request returns 202 at once, and `Jobs:MaxConcurrentJobs` workers process jobs with
+`Jobs:ParallelPages` pages at a time (Tesseract limited to one OpenMP thread each). Jobs are in memory; their folder
+holds the upload until it is processed and the result until `Jobs:RetentionHours` after completion.
 
 ### Profile Details
 
@@ -177,7 +193,9 @@ All components are designed to be thread-safe:
 ## Performance Considerations
 
 - Async/await for I/O operations
-- PDF pages processed with bounded parallelism (`Ocr:MaxParallelPages`)
+- PDF pages processed with bounded parallelism (`Ocr:MaxParallelPages`; `Jobs:ParallelPages` for jobs)
+- Uploads written to disk, not held in memory; page images rendered and deleted one at a time
+- Measured: 120-page image-only scan on 12 cores ≈ 230 s (~2 s/page)
 - Cancellation token support
 - Processing time logged per request
 - No blocking operations
@@ -210,7 +228,7 @@ All components are designed to be thread-safe:
 ### Resource Requirements
 - CPU: Multi-core recommended for parallel requests
 - Memory: ~500MB base + ~50MB per concurrent request
-- Disk: Tessdata files (~100MB per language)
+- Disk: Tessdata files (~100MB per language); jobs: upload + result per job, plus ~8 MB per page in progress
 
 ### Scaling
 - Stateless design allows horizontal scaling

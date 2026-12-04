@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace OCRServer.Models;
 
 /// <summary>
@@ -30,4 +32,22 @@ public class PageResult
     /// Skew correction applied before OCR, in degrees (0 when none).
     /// </summary>
     public double DeskewAngle { get; set; }
+
+    /// <summary>
+    /// Where the text came from: <c>ocr</c>, or <c>text-layer</c> when the PDF page already had text.
+    /// </summary>
+    public string Source { get; set; } = PageSources.Ocr;
+
+    /// <summary>
+    /// Set when this page could not be read (for example it took longer than the time limit). The other pages
+    /// are still returned. Omitted when the page was read.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Error { get; set; }
+}
+
+public static class PageSources
+{
+    public const string Ocr = "ocr";
+    public const string TextLayer = "text-layer";
 }

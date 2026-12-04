@@ -1,11 +1,9 @@
-using System.ComponentModel;
-using System.Diagnostics;
-
 namespace OCRServer.Services;
 
 /// <summary>
-/// Linux-only PDF renderer that shells out to Poppler's pdftoppm.
-/// Pipeline: PDF -> pdftoppm (300 DPI, grayscale) -> per-page image files (.pgm)
+/// Renders PDF pages to grayscale images with Poppler's pdftoppm.
+/// Long documents are rendered a page at a time, so disk use stays bounded
+/// (a 300 DPI letter page is ~8 MB as PGM) however many pages the PDF has.
 /// </summary>
 public sealed class PdftoppmPdfRenderer
 {
@@ -16,120 +14,89 @@ public sealed class PdftoppmPdfRenderer
         _logger = logger;
     }
 
-    public async Task<RenderedPdfPages> RenderToGrayImagesAsync(
-        byte[] pdfBytes,
-        int dpi,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Renders pages <paramref name="firstPage"/>..<paramref name="lastPage"/> (1-based, inclusive) into
+    /// <paramref name="outputDirectory"/>. Returns page number → image path.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, string>> RenderPagesAsync(
+        string pdfPath, int dpi, int firstPage, int lastPage, string outputDirectory, CancellationToken cancellationToken)
     {
         if (!OperatingSystem.IsLinux())
             throw new NotSupportedException("PdftoppmPdfRenderer is Linux-only.");
+        if (firstPage < 1 || lastPage < firstPage)
+            throw new ArgumentOutOfRangeException(nameof(firstPage), $"Invalid page range {firstPage}-{lastPage}.");
 
-        if (pdfBytes == null || pdfBytes.Length == 0)
-            throw new ArgumentException("PDF bytes are empty", nameof(pdfBytes));
+        Directory.CreateDirectory(outputDirectory);
+        var outputPrefix = Path.Combine(outputDirectory, "page");
 
-        var tempRoot = Path.Combine(Path.GetTempPath(), "ocrserver-pdftoppm", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempRoot);
+        // Grayscale PGM: stable, fast to write, and what the preprocessor wants. Files: page-1.pgm, page-012.pgm, ...
+        var result = await ExternalProcess.RunAsync(
+            "pdftoppm",
+            ["-r", dpi.ToString(), "-gray", "-f", firstPage.ToString(), "-l", lastPage.ToString(), pdfPath, outputPrefix],
+            ExternalProcess.PopplerHint,
+            cancellationToken,
+            workingDirectory: outputDirectory);
 
-        var inputPdfPath = Path.Combine(tempRoot, "input.pdf");
-        var outputPrefix = Path.Combine(tempRoot, "page");
-
-        try
+        if (result.ExitCode != 0)
         {
-            await File.WriteAllBytesAsync(inputPdfPath, pdfBytes, cancellationToken);
-
-            // Prefer grayscale PGM output for stability and OCR quality.
-            // Output files will look like: page-1.pgm, page-2.pgm, ...
-            var args = $"-r {dpi} -gray \"{inputPdfPath}\" \"{outputPrefix}\"";
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "pdftoppm",
-                Arguments = args,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = tempRoot,
-            };
-
-            using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-
-            try
-            {
-                if (!proc.Start())
-                    throw new InvalidOperationException("Failed to start pdftoppm process.");
-            }
-            catch (Win32Exception ex)
-            {
-                throw new InvalidOperationException(
-                    "pdftoppm was not found. Install Poppler utilities (Ubuntu/Debian: `sudo apt-get install -y poppler-utils`).",
-                    ex);
-            }
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-
-            try
-            {
-                await proc.WaitForExitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                TryKill(proc);
-                throw;
-            }
-
-            var stdout = await stdoutTask;
-            var stderr = await stderrTask;
-
-            if (proc.ExitCode != 0)
-            {
-                throw new InvalidOperationException(
-                    $"pdftoppm failed with exit code {proc.ExitCode}. stderr: {Trim(stderr)} stdout: {Trim(stdout)}");
-            }
-
-            var pageFiles = Directory
-                .EnumerateFiles(tempRoot, "page-*.*", SearchOption.TopDirectoryOnly)
-                .Where(f => f.EndsWith(".pgm", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".ppm", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
-                .OrderBy(ExtractPageNumber)
-                .ToArray();
-
-            if (pageFiles.Length == 0)
-                throw new InvalidOperationException("pdftoppm completed successfully but produced no page images.");
-
-            _logger.LogInformation("pdftoppm rendered {PageCount} page(s) at {Dpi} DPI into {TempDir}", pageFiles.Length, dpi, tempRoot);
-
-            return new RenderedPdfPages(tempRoot, pageFiles);
+            throw new InvalidOperationException(
+                $"pdftoppm failed with exit code {result.ExitCode} (pages {firstPage}-{lastPage}). stderr: {ExternalProcess.Trim(result.StdErr)}");
         }
-        catch
+
+        var pages = new Dictionary<int, string>();
+        foreach (var file in Directory.EnumerateFiles(outputDirectory, "page-*.*", SearchOption.TopDirectoryOnly))
         {
-            // On failure, clean up temp files immediately.
-            TryDeleteDirectory(tempRoot);
-            throw;
+            var name = Path.GetFileNameWithoutExtension(file);
+            var dash = name.LastIndexOf('-');
+            if (dash >= 0 && int.TryParse(name[(dash + 1)..], out var page))
+                pages[page] = file;
         }
+
+        if (pages.Count == 0)
+            throw new InvalidOperationException($"pdftoppm produced no page images for pages {firstPage}-{lastPage}.");
+
+        _logger.LogDebug("pdftoppm rendered pages {First}-{Last} at {Dpi} DPI", firstPage, lastPage, dpi);
+        return pages;
     }
 
-    private static int ExtractPageNumber(string filePath)
+    /// <summary>
+    /// Renders and processes <paramref name="pages"/>, up to <paramref name="parallelPages"/> at once: each worker
+    /// renders one page (pdftoppm is single-threaded, ~1 s a page at 300 DPI), hands the image to
+    /// <paramref name="processPage"/> and deletes it. Only the pages in progress are on disk, whatever the length.
+    /// A page that fails (render or processing) is reported to <paramref name="pageFailed"/> and the rest go on.
+    /// </summary>
+    public Task ProcessPagesAsync(
+        string pdfPath,
+        IReadOnlyList<int> pages,
+        int dpi,
+        int parallelPages,
+        string workDirectory,
+        Func<int, string, CancellationToken, ValueTask> processPage,
+        Action<int, Exception> pageFailed,
+        CancellationToken cancellationToken)
     {
-        var name = Path.GetFileNameWithoutExtension(filePath); // e.g. page-12
-        var dash = name.LastIndexOf('-');
-        if (dash < 0) return int.MaxValue;
-        return int.TryParse(name[(dash + 1)..], out var n) ? n : int.MaxValue;
-    }
-
-    private static void TryKill(Process proc)
-    {
-        try
-        {
-            if (!proc.HasExited)
-                proc.Kill(entireProcessTree: true);
-        }
-        catch
-        {
-            // best effort
-        }
+        return Parallel.ForEachAsync(
+            pages,
+            new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Math.Max(1, parallelPages) },
+            async (page, ct) =>
+            {
+                var pageDir = Path.Combine(workDirectory, $"render-{page:D5}");
+                try
+                {
+                    var images = await RenderPagesAsync(pdfPath, dpi, page, page, pageDir, ct);
+                    if (!images.TryGetValue(page, out var imagePath))
+                        throw new InvalidOperationException($"pdftoppm produced no image for page {page}.");
+                    await processPage(page, imagePath, ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    pageFailed(page, ex);
+                }
+                finally
+                {
+                    TryDeleteDirectory(pageDir);
+                }
+            });
     }
 
     private static void TryDeleteDirectory(string dir)
@@ -144,43 +111,4 @@ public sealed class PdftoppmPdfRenderer
             // best effort
         }
     }
-
-    private static string Trim(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s)) return "";
-        s = s.Trim();
-        return s.Length > 2000 ? s[..2000] + "…" : s;
-    }
 }
-
-/// <summary>
-/// Disposable handle for rendered PDF pages.
-/// Deleting the temp directory is required to avoid disk leaks.
-/// </summary>
-public sealed class RenderedPdfPages : IAsyncDisposable
-{
-    public string TempDirectory { get; }
-    public IReadOnlyList<string> PageImagePaths { get; }
-
-    internal RenderedPdfPages(string tempDirectory, IReadOnlyList<string> pageImagePaths)
-    {
-        TempDirectory = tempDirectory;
-        PageImagePaths = pageImagePaths;
-    }
-
-    public ValueTask DisposeAsync()
-    {
-        try
-        {
-            if (Directory.Exists(TempDirectory))
-                Directory.Delete(TempDirectory, recursive: true);
-        }
-        catch
-        {
-            // best effort
-        }
-
-        return ValueTask.CompletedTask;
-    }
-}
-

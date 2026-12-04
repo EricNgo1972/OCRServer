@@ -16,6 +16,8 @@ public sealed class OcrRequestValidationMiddleware
     private readonly ILogger<OcrRequestValidationMiddleware> _logger;
     private readonly long _maxUploadBytes;
     private readonly int _maxPdfPages;
+    private readonly long _maxJobUploadBytes;
+    private readonly int _maxJobPages;
 
     public OcrRequestValidationMiddleware(
         RequestDelegate next,
@@ -31,6 +33,10 @@ public sealed class OcrRequestValidationMiddleware
         _maxPdfPages = (int)TryParseLong(configuration["OcrLimits:MaxPdfPages"], fallback: 30);
         if (_maxUploadBytes <= 0) _maxUploadBytes = 1;
         if (_maxPdfPages <= 0) _maxPdfPages = 1;
+
+        // Background jobs (POST /api/Ocr/jobs) have their own, larger limits.
+        _maxJobUploadBytes = Math.Max(_maxUploadBytes, OcrLimits.MaxJobUploadBytes(configuration));
+        _maxJobPages = Math.Max(_maxPdfPages, (int)TryParseLong(configuration["OcrLimits:MaxJobPages"], fallback: 2000));
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -41,12 +47,17 @@ public sealed class OcrRequestValidationMiddleware
             return;
         }
 
-        // Best-effort early reject based on Content-Length (multipart adds overhead, so this is approximate).
-        if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > _maxUploadBytes)
+        bool isJob = OcrEndpointMatcher.IsJobSubmitRequest(context);
+        long maxUploadBytes = isJob ? _maxJobUploadBytes : _maxUploadBytes;
+        int maxPdfPages = isJob ? _maxJobPages : _maxPdfPages;
+        string jobHint = isJob ? "" : " Send long documents to POST /api/Ocr/jobs.";
+
+        // Best-effort early reject based on Content-Length (multipart adds a little, hence the 64 KB margin).
+        if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > maxUploadBytes + 65536)
         {
             context.Items[HttpContextItemKeys.OcrRejectedReason] = "max_upload_bytes";
             context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
-            await context.Response.WriteAsJsonAsync(new { error = $"Payload too large. Max allowed is {_maxUploadBytes} bytes." });
+            await context.Response.WriteAsJsonAsync(new { error = $"Payload too large. Max allowed is {maxUploadBytes} bytes.{jobHint}" });
             return;
         }
 
@@ -75,11 +86,11 @@ public sealed class OcrRequestValidationMiddleware
 
         context.Items[HttpContextItemKeys.OcrFileSizeBytes] = file.Length;
 
-        if (file.Length > _maxUploadBytes)
+        if (file.Length > maxUploadBytes)
         {
             context.Items[HttpContextItemKeys.OcrRejectedReason] = "max_upload_bytes";
             context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
-            await context.Response.WriteAsJsonAsync(new { error = $"File too large. Max allowed is {_maxUploadBytes} bytes." });
+            await context.Response.WriteAsJsonAsync(new { error = $"File too large. Max allowed is {maxUploadBytes} bytes.{jobHint}" });
             return;
         }
 
@@ -96,6 +107,14 @@ public sealed class OcrRequestValidationMiddleware
             return;
         }
 
+        if (isJob && !isPdf)
+        {
+            context.Items[HttpContextItemKeys.OcrRejectedReason] = "job_requires_pdf";
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsJsonAsync(new { error = "Jobs accept PDF files only. Send images to POST /api/Ocr." });
+            return;
+        }
+
         int pages = 1;
         if (isPdf)
         {
@@ -105,11 +124,11 @@ public sealed class OcrRequestValidationMiddleware
 
         context.Items[HttpContextItemKeys.OcrPageCount] = pages;
 
-        if (isPdf && pages > _maxPdfPages)
+        if (isPdf && pages > maxPdfPages)
         {
             context.Items[HttpContextItemKeys.OcrRejectedReason] = "max_pdf_pages";
             context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
-            await context.Response.WriteAsJsonAsync(new { error = $"PDF has too many pages ({pages}). Max allowed is {_maxPdfPages}." });
+            await context.Response.WriteAsJsonAsync(new { error = $"PDF has too many pages ({pages}). Max allowed is {maxPdfPages}.{jobHint}" });
             return;
         }
 
@@ -118,5 +137,22 @@ public sealed class OcrRequestValidationMiddleware
 
     private static long TryParseLong(string? value, long fallback)
         => long.TryParse(value, out var v) ? v : fallback;
+}
+
+/// <summary>Upload limits shared by the validation middleware and the Kestrel/form setup in Program.cs.</summary>
+public static class OcrLimits
+{
+    public const long DefaultMaxUploadBytes = 20L * 1024 * 1024;
+    public const long DefaultMaxJobUploadBytes = 500L * 1024 * 1024;
+
+    public static long MaxUploadBytes(IConfiguration configuration)
+        => long.TryParse(configuration["OcrLimits:MaxUploadBytes"], out var v) && v > 0 ? v : DefaultMaxUploadBytes;
+
+    public static long MaxJobUploadBytes(IConfiguration configuration)
+        => long.TryParse(configuration["OcrLimits:MaxJobUploadBytes"], out var v) && v > 0 ? v : DefaultMaxJobUploadBytes;
+
+    /// <summary>Largest request body the server accepts at all: the biggest upload plus room for the multipart wrapping.</summary>
+    public static long MaxRequestBodyBytes(IConfiguration configuration)
+        => Math.Max(MaxUploadBytes(configuration), MaxJobUploadBytes(configuration)) + 1024 * 1024;
 }
 

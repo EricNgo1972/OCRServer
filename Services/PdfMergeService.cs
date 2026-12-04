@@ -1,63 +1,73 @@
-using System.ComponentModel;
-using System.Diagnostics;
-
 namespace OCRServer.Services;
 
 /// <summary>
-/// Merges single-page PDFs into one document with Poppler's <c>pdfunite</c>.
+/// Joins and splits PDFs with Poppler's <c>pdfunite</c> and <c>pdfseparate</c>.
 /// </summary>
 public sealed class PdfMergeService
 {
-    public async Task<byte[]> MergeFilesAsync(IReadOnlyList<string> pdfPaths, CancellationToken cancellationToken)
+    // pdfunite keeps every input open at once; merging in batches stays under the open-file limit (often 1024).
+    private const int MaxFilesPerMerge = 200;
+
+    /// <summary>Merges <paramref name="pdfPaths"/>, in order, into <paramref name="outputPath"/>.</summary>
+    public async Task MergeToFileAsync(IReadOnlyList<string> pdfPaths, string outputPath, CancellationToken cancellationToken)
     {
         if (pdfPaths.Count == 0)
             throw new ArgumentException("No PDF pages to merge.", nameof(pdfPaths));
 
         if (pdfPaths.Count == 1)
-            return await File.ReadAllBytesAsync(pdfPaths[0], cancellationToken);
-
-        var outputPath = Path.Combine(Path.GetDirectoryName(pdfPaths[0])!, $"merged-{Guid.NewGuid():N}.pdf");
-
-        var psi = new ProcessStartInfo
         {
-            FileName = "pdfunite",
-            UseShellExecute = false,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-        };
-        foreach (var path in pdfPaths)
-            psi.ArgumentList.Add(path);
-        psi.ArgumentList.Add(outputPath);
+            File.Copy(pdfPaths[0], outputPath, overwrite: true);
+            return;
+        }
 
-        using var proc = new Process { StartInfo = psi };
+        if (pdfPaths.Count <= MaxFilesPerMerge)
+        {
+            await UniteAsync(pdfPaths, outputPath, cancellationToken);
+            return;
+        }
+
+        // Large documents: merge batches into intermediate files, then merge those.
+        var workDir = Path.Combine(Path.GetDirectoryName(outputPath)!, $"merge-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workDir);
         try
         {
-            proc.Start();
+            var parts = new List<string>();
+            for (int i = 0; i < pdfPaths.Count; i += MaxFilesPerMerge)
+            {
+                var part = Path.Combine(workDir, $"part-{parts.Count:D4}.pdf");
+                var batch = pdfPaths.Skip(i).Take(MaxFilesPerMerge).ToList();
+                if (batch.Count == 1)
+                    File.Copy(batch[0], part);
+                else
+                    await UniteAsync(batch, part, cancellationToken);
+                parts.Add(part);
+            }
+
+            await MergeToFileAsync(parts, outputPath, cancellationToken);
         }
-        catch (Win32Exception ex)
+        finally
         {
-            throw new InvalidOperationException(
-                "pdfunite was not found. Install Poppler utilities (Ubuntu/Debian: `sudo apt-get install -y poppler-utils`).", ex);
+            try { Directory.Delete(workDir, recursive: true); } catch { }
         }
+    }
 
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        _ = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+    /// <summary>Copies one page of <paramref name="pdfPath"/> to its own PDF file.</summary>
+    public async Task ExtractPageAsync(string pdfPath, int page, string outputPath, CancellationToken cancellationToken)
+    {
+        var result = await ExternalProcess.RunAsync(
+            "pdfseparate", ["-f", page.ToString(), "-l", page.ToString(), pdfPath, outputPath],
+            ExternalProcess.PopplerHint, cancellationToken);
 
-        try
-        {
-            await proc.WaitForExitAsync(cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            throw;
-        }
+        if (result.ExitCode != 0 || !File.Exists(outputPath))
+            throw new InvalidOperationException($"pdfseparate failed for page {page} with exit code {result.ExitCode}: {ExternalProcess.Trim(result.StdErr)}");
+    }
 
-        var stderr = await stderrTask;
-        if (proc.ExitCode != 0 || !File.Exists(outputPath))
-            throw new InvalidOperationException($"pdfunite failed with exit code {proc.ExitCode}: {stderr.Trim()}");
+    private static async Task UniteAsync(IReadOnlyList<string> inputs, string outputPath, CancellationToken cancellationToken)
+    {
+        var result = await ExternalProcess.RunAsync(
+            "pdfunite", [.. inputs, outputPath], ExternalProcess.PopplerHint, cancellationToken);
 
-        return await File.ReadAllBytesAsync(outputPath, cancellationToken);
+        if (result.ExitCode != 0 || !File.Exists(outputPath))
+            throw new InvalidOperationException($"pdfunite failed with exit code {result.ExitCode}: {ExternalProcess.Trim(result.StdErr)}");
     }
 }
